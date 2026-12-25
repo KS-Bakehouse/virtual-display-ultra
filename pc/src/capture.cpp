@@ -1,11 +1,37 @@
 #include "capture.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <cwctype>
 
 using Microsoft::WRL::ComPtr;
 
 namespace paddisplay::host {
+
+namespace {
+
+uint32_t RotationToIndex(DXGI_MODE_ROTATION rot) {
+    switch (rot) {
+    case DXGI_MODE_ROTATION_ROTATE90: return 1u;
+    case DXGI_MODE_ROTATION_ROTATE180: return 2u;
+    case DXGI_MODE_ROTATION_ROTATE270: return 3u;
+    default: return 0u;
+    }
+}
+
+bool LooksLikeVirtualDisplayName(const std::wstring& s) {
+    std::wstring lo = s;
+    std::transform(lo.begin(), lo.end(), lo.begin(), [](wchar_t ch) {
+        return static_cast<wchar_t>(std::towlower(ch));
+    });
+    return lo.find(L"virtual display") != std::wstring::npos ||
+           lo.find(L"mttvdd") != std::wstring::npos ||
+           lo.find(L"mtt1337") != std::wstring::npos ||
+           lo.find(L"iddsample") != std::wstring::npos;
+}
+
+} // namespace
 
 std::vector<DisplayInfo> EnumerateDisplays() {
     std::vector<DisplayInfo> result;
@@ -43,6 +69,32 @@ std::vector<DisplayInfo> EnumerateDisplays() {
             info.width = static_cast<uint32_t>(info.right - info.left);
             info.height = static_cast<uint32_t>(info.bottom - info.top);
             info.is_primary = (info.left == 0 && info.top == 0);
+            info.is_virtual = LooksLikeVirtualDisplayName(info.adapter_name);
+            info.rotation = RotationToIndex(odesc.Rotation);
+
+            if (!info.is_virtual) {
+                DISPLAY_DEVICEW adp{};
+                adp.cb = sizeof(adp);
+                for (DWORD di = 0; EnumDisplayDevicesW(nullptr, di, &adp, 0); ++di) {
+                    if (info.device_name == adp.DeviceName) {
+                        if (LooksLikeVirtualDisplayName(adp.DeviceString) ||
+                            LooksLikeVirtualDisplayName(adp.DeviceID)) {
+                            info.is_virtual = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            if (!info.is_virtual) {
+                DISPLAY_DEVICEW mon{};
+                mon.cb = sizeof(mon);
+                if (EnumDisplayDevicesW(info.device_name.c_str(), 0, &mon, 0)) {
+                    if (LooksLikeVirtualDisplayName(mon.DeviceString) ||
+                        LooksLikeVirtualDisplayName(mon.DeviceID)) {
+                        info.is_virtual = true;
+                    }
+                }
+            }
 
             ComPtr<IDXGIOutput6> output6;
             if (SUCCEEDED(output.As(&output6))) {
@@ -105,6 +157,7 @@ bool DesktopCapture::Initialize(uint32_t adapter_idx, uint32_t output_idx) {
     src_top_ = odesc.DesktopCoordinates.top;
     src_width_ = static_cast<uint32_t>(odesc.DesktopCoordinates.right - odesc.DesktopCoordinates.left);
     src_height_ = static_cast<uint32_t>(odesc.DesktopCoordinates.bottom - odesc.DesktopCoordinates.top);
+    src_rotation_ = RotationToIndex(odesc.Rotation);
     cursor_ = CursorState{};
     dxgi_cursor_logged_ = false;
 
@@ -169,6 +222,13 @@ bool DesktopCapture::InitDuplication() {
     }
     if (FAILED(hr)) {
         hr = output1_->DuplicateOutput(device_.Get(), &duplication_);
+    }
+    if (SUCCEEDED(hr) && duplication_) {
+        DXGI_OUTDUPL_DESC dd{};
+        duplication_->GetDesc(&dd);
+        if (dd.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED) {
+            src_rotation_ = RotationToIndex(dd.Rotation);
+        }
     }
     return SUCCEEDED(hr);
 }

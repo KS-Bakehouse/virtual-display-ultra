@@ -209,7 +209,9 @@ bool HardwareVideoEncoder::TryActivateCodec(
             SetCodecApiUInt32(api.Get(), CODECAPI_AVEncCommonMaxBitRate, bps);
             SetCodecApiUInt32(api.Get(), CODECAPI_AVEncCommonBufferSize, bps / 4u);
             SetCodecApiUInt32(api.Get(), CODECAPI_AVEncCommonQualityVsSpeed, 33u);
-            SetCodecApiUInt32(api.Get(), CODECAPI_AVEncMPVGOPSize, fps * 2u);
+            // Use a long GOP (10s) to avoid periodic 2-second IDR bitrate spikes on USB 2.0/3.x;
+            // explicit IDR frames are still forced on connect, resize, and loss recovery.
+            SetCodecApiUInt32(api.Get(), CODECAPI_AVEncMPVGOPSize, fps * 10u);
         }
 
         ComPtr<IMFMediaType> out_type;

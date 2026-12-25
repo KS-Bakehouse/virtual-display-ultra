@@ -46,6 +46,7 @@ class StreamClient(
     @Volatile private var decoder: MediaCodec? = null
     private val decoderLock = Any()
     private val sendLock = Any()
+    @Volatile private var lastAutoIdrMs = 0L
 
     @Volatile private var activeCodec = -1
     @Volatile private var activeWidth = 0
@@ -78,6 +79,14 @@ class StreamClient(
     }
 
     fun requestIdr() = sendToggle(Protocol.TOGGLE_REQUEST_IDR, 1)
+
+    private fun requestIdrThrottled() {
+        val now = System.currentTimeMillis()
+        if (now - lastAutoIdrMs >= 500L) {
+            lastAutoIdrMs = now
+            requestIdr()
+        }
+    }
 
     fun sendToggleLayout(layoutMode: Byte) = sendToggle(Protocol.TOGGLE_DISPLAY_LAYOUT, layoutMode)
 
@@ -183,32 +192,73 @@ class StreamClient(
             Protocol.CODEC_AV1_8BIT, Protocol.CODEC_AV1_10BIT -> "video/av01"
             else -> "video/hevc"
         }
-        val mc = MediaCodec.createDecoderByType(mime)
-        val format = MediaFormat.createVideoFormat(mime, width, height).apply {
-            setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-            setInteger(MediaFormat.KEY_PRIORITY, 0)
-            setInteger(MediaFormat.KEY_OPERATING_RATE, hz)
-            setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
-            when (hdrMode) {
-                Protocol.HDR_MODE_HDR10_PQ, Protocol.HDR_MODE_HDR10_PLUS -> {
-                    setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
-                    setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_ST2084)
-                    setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, buildCta861StaticInfo(peakNits, maxFallNits))
+
+        fun buildFormat(useLowLatency: Boolean, useOperatingRate: Boolean): MediaFormat {
+            return MediaFormat.createVideoFormat(mime, width, height).apply {
+                if (useLowLatency) {
+                    setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                    setInteger(MediaFormat.KEY_PRIORITY, 0)
                 }
-                Protocol.HDR_MODE_HLG -> {
-                    setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
-                    setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_HLG)
-                    setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, buildCta861StaticInfo(peakNits, maxFallNits))
+                if (useOperatingRate) {
+                    setInteger(MediaFormat.KEY_OPERATING_RATE, hz)
                 }
-                else -> {
-                    setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
-                    setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                when (hdrMode) {
+                    Protocol.HDR_MODE_HDR10_PQ, Protocol.HDR_MODE_HDR10_PLUS -> {
+                        setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
+                        setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_ST2084)
+                        setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, buildCta861StaticInfo(peakNits, maxFallNits))
+                    }
+                    Protocol.HDR_MODE_HLG -> {
+                        setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
+                        setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_HLG)
+                        setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, buildCta861StaticInfo(peakNits, maxFallNits))
+                    }
+                    else -> {
+                        setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                        setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                    }
                 }
             }
         }
-        mc.configure(format, surface, null, 0)
-        mc.start()
-        decoder = mc
+
+        // 3-tier universal decoder fallback for Qualcomm / MediaTek / Exynos / Kirin / Tensor SoCs:
+        // Tier 1: explicit .low_latency HW decoder + low-latency + operating-rate
+        // Tier 2: default platform decoder + low-latency + operating-rate
+        // Tier 3: default platform decoder with basic safe format (no low-latency/operating-rate hints)
+        val attempts: List<() -> MediaCodec> = listOf(
+            {
+                val c = createPreferredDecoder(mime)
+                c.configure(buildFormat(useLowLatency = true, useOperatingRate = true), surface, null, 0)
+                c.start()
+                c
+            },
+            {
+                val c = MediaCodec.createDecoderByType(mime)
+                c.configure(buildFormat(useLowLatency = true, useOperatingRate = true), surface, null, 0)
+                c.start()
+                c
+            },
+            {
+                val c = MediaCodec.createDecoderByType(mime)
+                c.configure(buildFormat(useLowLatency = false, useOperatingRate = false), surface, null, 0)
+                c.start()
+                c
+            },
+        )
+
+        var mc: MediaCodec? = null
+        var lastErr: Exception? = null
+        for (attempt in attempts) {
+            try {
+                mc = attempt()
+                break
+            } catch (e: Exception) {
+                lastErr = e
+            }
+        }
+        val activeMc = mc ?: throw (lastErr ?: IllegalStateException("Unable to configure decoder for $mime"))
+        decoder = activeMc
         activeCodec = codec
         activeWidth = width
         activeHeight = height
@@ -218,7 +268,7 @@ class StreamClient(
         activeMaxFallNits = maxFallNits
         activeSdrWhiteNits = sdrWhiteNits
         onActiveStreamFormat(hdrMode, peakNits, maxFallNits, sdrWhiteNits)
-        return mc
+        return activeMc
     }
 
     private fun codecLabelOf(codec: Int): String = when (codec) {
@@ -424,7 +474,10 @@ class StreamClient(
                                 mc.queueInputBuffer(inIdx, 0, bs.size, System.nanoTime() / 1000L, codecFlags)
                             } else {
                                 mc.queueInputBuffer(inIdx, 0, 0, 0, 0)
+                                requestIdrThrottled()
                             }
+                        } else {
+                            requestIdrThrottled()
                         }
                     } catch (_: Exception) {
                     }
@@ -451,7 +504,13 @@ class StreamClient(
             ctrlRecvThread.interrupt()
         } catch (e: Exception) {
             if (running.get()) {
-                onStatus("连接中断: ${e.message ?: e.javaClass.simpleName}", false)
+                val friendly = when (e) {
+                    is java.io.EOFException -> "电脑端已断开连接"
+                    is java.net.ConnectException -> "未能连接到电脑端（请确认 PC 端已启动且 ADB 转发就绪）"
+                    is java.net.SocketTimeoutException -> "连接超时（请检查 USB 数据线连接）"
+                    else -> e.message ?: e.javaClass.simpleName
+                }
+                onStatus("连接中断: $friendly", false)
             }
         } finally {
             running.set(false)
@@ -507,6 +566,29 @@ class StreamClient(
                 }
             }
             return mask
+        }
+
+        fun createPreferredDecoder(mime: String): MediaCodec {
+            try {
+                val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+                val lowLatency = list.codecInfos.firstOrNull { info ->
+                    !info.isEncoder &&
+                        !info.name.startsWith("c2.android.", ignoreCase = true) &&
+                        !info.name.startsWith("OMX.google.", ignoreCase = true) &&
+                        info.name.contains("low_latency", ignoreCase = true) &&
+                        info.supportedTypes.any { it.equals(mime, ignoreCase = true) }
+                }
+                if (lowLatency != null) {
+                    return MediaCodec.createByCodecName(lowLatency.name)
+                }
+            } catch (_: Exception) {
+            }
+            return MediaCodec.createDecoderByType(mime)
+        }
+
+        fun pickMaxRefreshHz(display: Display): Int {
+            val maxRate = display.supportedModes.maxOfOrNull { it.refreshRate } ?: 120f
+            return roundHz(maxRate)
         }
 
         fun pickRefreshMode(display: Display, targetHz: Int): Display.Mode? {

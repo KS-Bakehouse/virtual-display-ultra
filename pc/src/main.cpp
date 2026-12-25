@@ -38,10 +38,11 @@ void PrintDisplays(const std::vector<DisplayInfo>& displays) {
         const auto& d = displays[i];
         std::string dev = WideToUtf8(d.device_name);
         std::string adp = WideToUtf8(d.adapter_name);
-        std::printf("[%zu] %s | %s | %ux%u at (%d,%d) %s\n",
+        std::printf("[%zu] %s | %s | %ux%u at (%d,%d) %s%s\n",
             i, dev.c_str(), adp.c_str(),
             d.width, d.height, d.left, d.top,
-            d.is_primary ? "[PRIMARY]" : "[SECONDARY]");
+            d.is_primary ? "[PRIMARY]" : "[SECONDARY]",
+            d.is_virtual ? " [VIRTUAL]" : "");
     }
     std::fflush(stdout);
 }

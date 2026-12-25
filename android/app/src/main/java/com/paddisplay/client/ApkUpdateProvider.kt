@@ -42,7 +42,7 @@ class ApkUpdateProvider : ContentProvider() {
         val cursor = MatrixCursor(cols)
         val row = Array<Any?>(cols.size) { idx ->
             when (cols[idx]) {
-                OpenableColumns.DISPLAY_NAME -> "PadDisplay-update.apk"
+                OpenableColumns.DISPLAY_NAME -> "VirtualDisplayUltra-update.apk"
                 OpenableColumns.SIZE -> file.length()
                 else -> null
             }

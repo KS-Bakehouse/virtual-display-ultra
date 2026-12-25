@@ -248,11 +248,28 @@ bool SetAutoStartEnabled(bool enable, std::wstring& out_err) {
 }
 
 std::wstring DefaultApkPath() {
-    std::wstring path = ExePath();
-    // pc\build\PadDisplay.exe -> ..\..\android\app\build\outputs\apk\debug\app-debug.apk
+    std::wstring exe = ExePath();
+    auto slash = exe.find_last_of(L"\\/");
+    std::wstring exe_dir = (slash != std::wstring::npos) ? exe.substr(0, slash) : L".";
+
+    // 1. Check Release-bundled APK beside VirtualDisplayUltra.exe (VirtualDisplayUltra*.apk or app-debug.apk)
+    WIN32_FIND_DATAW fd{};
+    HANDLE hf = FindFirstFileW((exe_dir + L"\\VirtualDisplayUltra*.apk").c_str(), &fd);
+    if (hf != INVALID_HANDLE_VALUE) {
+        std::wstring found = exe_dir + L"\\" + fd.cFileName;
+        FindClose(hf);
+        return found;
+    }
+    std::wstring beside_debug = exe_dir + L"\\app-debug.apk";
+    if (GetFileAttributesW(beside_debug.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return beside_debug;
+    }
+
+    // 2. Fallback to developer repo build output path
+    std::wstring path = exe;
     for (int i = 0; i < 3; ++i) {
-        auto slash = path.find_last_of(L"\\/");
-        if (slash != std::wstring::npos) path = path.substr(0, slash);
+        auto s = path.find_last_of(L"\\/");
+        if (s != std::wstring::npos) path = path.substr(0, s);
     }
     return path + L"\\android\\app\\build\\outputs\\apk\\debug\\app-debug.apk";
 }
@@ -279,8 +296,8 @@ void LoadSettings() {
     g.auto_start_on_usb = GetPrivateProfileIntW(L"Startup", L"AutoStartOnUsb", 1, ini.c_str()) != 0;
     g.auto_profile_match = GetPrivateProfileIntW(L"Startup", L"AutoProfileMatch", 1, ini.c_str()) != 0;
     if (auto_start_init == 0) {
-        std::wstring err;
-        g.auto_start = SetAutoStartEnabled(true, err);
+        // Opt-in only: never silently add to Windows Startup registry on first launch.
+        g.auto_start = IsAutoStartEnabled();
         WritePrivateProfileStringW(L"Startup", L"AutoStartInitialized", L"1", ini.c_str());
         WritePrivateProfileStringW(L"Startup", L"AutoStartOnUsb", g.auto_start_on_usb ? L"1" : L"0", ini.c_str());
         WritePrivateProfileStringW(L"Startup", L"AutoProfileMatch", g.auto_profile_match ? L"1" : L"0", ini.c_str());
@@ -345,7 +362,7 @@ void AddItems(HWND cmb, const std::vector<const wchar_t*>& items) {
 void TargetSizeForLayout(proto::DisplayLayoutMode layout, uint32_t& out_w, uint32_t& out_h) {
     uint32_t base_w = g.active_profile.panel_width > 0 ? g.active_profile.panel_width : 3200u;
     uint32_t base_h = g.active_profile.panel_height > 0 ? g.active_profile.panel_height : 2136u;
-    uint32_t notch = g.active_profile.notch_top_px > 0 ? g.active_profile.notch_top_px : 44u;
+    uint32_t notch = g.active_profile.locked ? g.active_profile.notch_top_px : 44u;
     if (layout == proto::DisplayLayoutMode::NotchSafe) {
         out_w = base_w & ~1u;
         out_h = (base_h > notch ? (base_h - notch) : base_h) & ~1u;
@@ -363,12 +380,16 @@ void UpdateLayoutComboLabels() {
     int prev = static_cast<int>(g.settings.layout);
     uint32_t base_w = g.active_profile.panel_width > 0 ? g.active_profile.panel_width : 3200u;
     uint32_t base_h = g.active_profile.panel_height > 0 ? g.active_profile.panel_height : 2136u;
-    uint32_t notch = g.active_profile.notch_top_px > 0 ? g.active_profile.notch_top_px : 44u;
+    uint32_t notch = g.active_profile.locked ? g.active_profile.notch_top_px : 44u;
     uint32_t safe_h = (base_h > notch ? (base_h - notch) : base_h) & ~1u;
 
     wchar_t full_lbl[96]{}, notch_lbl[96]{}, port_lbl[96]{};
     _snwprintf_s(full_lbl, _TRUNCATE, L"满屏铺满 (%ux%u)", base_w, base_h);
-    _snwprintf_s(notch_lbl, _TRUNCATE, L"避刘海安全区 (%ux%u)", base_w, safe_h);
+    if (g.active_profile.locked && notch == 0) {
+        _snwprintf_s(notch_lbl, _TRUNCATE, L"避刘海安全区 (无刘海 %ux%u)", base_w, base_h);
+    } else {
+        _snwprintf_s(notch_lbl, _TRUNCATE, L"避刘海安全区 (%ux%u)", base_w, safe_h);
+    }
     _snwprintf_s(port_lbl, _TRUNCATE, L"竖屏 (%ux%u)", base_h, base_w);
     AddItems(g.cmb_layout, { full_lbl, notch_lbl, port_lbl });
     SendMessageW(g.cmb_layout, CB_SETCURSEL, prev, 0);
@@ -405,20 +426,38 @@ void UpdateVddStatusLabel() {
 }
 
 void RefreshDisplays() {
+    int prev_sel = g.settings.output_index;
     g.displays = EnumerateDisplays();
     SendMessageW(g.cmb_display, CB_RESETCONTENT, 0, 0);
-    int select_idx = 0;
+    int select_idx = -1;
     for (size_t i = 0; i < g.displays.size(); ++i) {
         const auto& d = g.displays[i];
+        const wchar_t* tag = d.is_virtual ? L"[虚拟副屏]" : (d.is_primary ? L"[主屏]" : L"[副屏]");
         wchar_t buf[256]{};
         _snwprintf_s(buf, _TRUNCATE, L"[%zu] %s  %ux%u  (%s) %s",
-            i, d.device_name.c_str(), d.width, d.height, d.adapter_name.c_str(),
-            d.is_primary ? L"[主屏]" : L"[副屏]");
+            i, d.device_name.c_str(), d.width, d.height, d.adapter_name.c_str(), tag);
         SendMessageW(g.cmb_display, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(buf));
-        if (!d.is_primary) select_idx = static_cast<int>(i);
     }
     if (!g.displays.empty()) {
+        // Keep the user's explicit display selection if still valid.
+        if (prev_sel >= 0 && prev_sel < static_cast<int>(g.displays.size())) {
+            select_idx = prev_sel;
+        } else {
+            // Otherwise prefer virtual display, then first secondary, then primary.
+            for (size_t i = 0; i < g.displays.size(); ++i) {
+                if (g.displays[i].is_virtual) { select_idx = static_cast<int>(i); break; }
+            }
+            if (select_idx < 0) {
+                for (size_t i = 0; i < g.displays.size(); ++i) {
+                    if (!g.displays[i].is_primary) { select_idx = static_cast<int>(i); break; }
+                }
+            }
+            if (select_idx < 0) select_idx = 0;
+        }
+        bool was_updating = g.updating_ui;
+        g.updating_ui = true;
         SendMessageW(g.cmb_display, CB_SETCURSEL, select_idx, 0);
+        g.updating_ui = was_updating;
         g.settings.output_index = select_idx;
     }
     if (g.lbl_vdd_status) {
@@ -601,12 +640,12 @@ void ApplyProfileToUi(const DeviceProfile& prof, bool try_apply_display_mode) {
         uint32_t tw = prof.panel_width, th = prof.panel_height;
         TargetSizeForLayout(g.settings.layout, tw, th);
         for (const auto& d : g.displays) {
-            if (!d.is_primary) {
+            if (d.is_virtual) {
                 std::wstring mode_msg;
                 if (ApplyDisplayMode(d.device_name, tw, th, prof.max_refresh_hz, mode_msg)) {
                     AppendLog(L"[档案] " + mode_msg);
                 } else {
-                    AppendLog(L"[档案] 2号副屏尚未包含新分辨率 " + std::to_wstring(tw) + L"x" + std::to_wstring(th) + L"，请点击一次「启用虚拟副屏」注册。");
+                    AppendLog(L"[档案] 虚拟副屏尚未包含新分辨率 " + std::to_wstring(tw) + L"x" + std::to_wstring(th) + L"，请点击一次「启用虚拟副屏」注册。");
                 }
                 break;
             }
@@ -717,7 +756,7 @@ void StartSession(bool is_auto) {
         g.settings.allow_primary_fallback = !g.auto_manage_vdd;
         if (g.session.Start(g.settings)) {
             SetWindowTextW(g.btn_start_stop, L"停止服务");
-            UpdateTrayTooltip(L"PadDisplay — 正在连接平板...");
+            UpdateTrayTooltip(L"Virtual Display Ultra — 正在连接平板...");
         }
     }
 }
@@ -730,7 +769,7 @@ void StopSession(bool manual_stop) {
         g.session.Stop();
     }
     SetWindowTextW(g.btn_start_stop, L"启动副屏服务");
-    UpdateTrayTooltip(L"PadDisplay — 等待 USB 接入");
+    UpdateTrayTooltip(L"Virtual Display Ultra — 等待 USB 接入");
     if (manual_stop && g.auto_manage_vdd && g.vdd_enabled_by_us) {
         g.vdd_enabled_by_us = false;
         AppendLog(L"正在自动关闭 2 号虚拟副屏（恢复单屏）...");
@@ -753,7 +792,7 @@ void ApplyAutoStartToggle(bool enable) {
     } else {
         g.auto_start = IsAutoStartEnabled();
         AppendLog(L"[启动] " + err);
-        MessageBoxW(g.hwnd, err.c_str(), L"PadDisplay 开机自启动", MB_ICONWARNING);
+        MessageBoxW(g.hwnd, err.c_str(), L"Virtual Display Ultra 开机自启动", MB_ICONWARNING);
     }
     SyncUiFromSettings();
     SaveSettings();
@@ -782,7 +821,7 @@ void ShowTrayMenu(HWND hwnd) {
     AppendMenuW(menu, MF_STRING | (g.auto_start ? MF_CHECKED : 0), ID_TRAY_AUTO_START, L"开机自启动（最小化到托盘）");
     AppendMenuW(menu, MF_STRING | (g.auto_start_on_usb ? MF_CHECKED : 0), ID_TRAY_AUTO_USB, L"插上 USB 自动开启副屏");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"彻底退出 PadDisplay");
+    AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"彻底退出 Virtual Display Ultra");
 
     POINT pt{};
     GetCursorPos(&pt);
@@ -950,7 +989,25 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         int id = LOWORD(wParam);
         int code = HIWORD(wParam);
         if (code == CBN_SELCHANGE) {
+            int prev_output = g.settings.output_index;
             ReadSettingsFromUi();
+            if (id == ID_CMB_DISPLAY && g.session.IsRunning() && g.settings.output_index != prev_output) {
+                AppendLog(L"[显示] 检测到切换采集显示器，正在重启串流并重连平板...");
+                g.session.Stop();
+                g.settings.allow_primary_fallback = true;
+                if (g.session.Start(g.settings)) {
+                    SetWindowTextW(g.btn_start_stop, L"停止服务");
+                    if (g.settings.auto_adb_reverse) {
+                        std::thread([]() {
+                            Sleep(450);
+                            std::wstring log;
+                            LaunchTabletClientAutoConnect(log);
+                            auto* msg = new std::wstring(std::move(log));
+                            PostMessageW(g.hwnd, WM_APP_LOG, 0, reinterpret_cast<LPARAM>(msg));
+                        }).detach();
+                    }
+                }
+            }
             return 0;
         }
         switch (id) {
@@ -1000,13 +1057,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
         case ID_BTN_INSTALL_APK: {
             EnableWindow(g.btn_install_apk, FALSE);
-            AppendLog(L"正在尝试安装 APK 到小米平板 7 Ultra...");
+            AppendLog(L"正在尝试安装/推送 APK 到已连接的 Android 平板...");
             std::thread([]() {
                 std::wstring result;
                 bool ok = InstallOrPushApk(DefaultApkPath(), result);
                 auto* logMsg = new std::wstring(ok ? L"APK 操作完成。" : L"APK 操作失败。");
                 PostMessageW(g.hwnd, WM_APP_LOG, 0, reinterpret_cast<LPARAM>(logMsg));
-                MessageBoxW(g.hwnd, result.c_str(), ok ? L"PadDisplay 安装提示" : L"PadDisplay 安装失败",
+                MessageBoxW(g.hwnd, result.c_str(), ok ? L"Virtual Display Ultra 安装提示" : L"Virtual Display Ultra 安装失败",
                     ok ? MB_ICONINFORMATION : MB_ICONWARNING);
                 EnableWindow(g.btn_install_apk, TRUE);
             }).detach();
@@ -1258,7 +1315,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (!g.tray_balloon_shown) {
                 g.tray_balloon_shown = true;
                 ShowTrayBalloon(
-                    L"PadDisplay 已最小化到托盘",
+                    L"Virtual Display Ultra 已最小化到托盘",
                     L"插上平板 USB 将自动开启副屏。右键托盘图标可彻底退出。");
             }
             return 0;
@@ -1279,7 +1336,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         RemoveTrayIcon();
         g.session.Stop();
-        if (g.auto_manage_vdd && g.vdd_enabled_by_us) {
+        bool has_active_vdd = false;
+        for (const auto& d : g.displays) {
+            if (d.is_virtual) { has_active_vdd = true; break; }
+        }
+        if (g.auto_manage_vdd && (g.vdd_enabled_by_us || has_active_vdd)) {
             std::wstring vdd_msg;
             DisableVirtualDisplay(vdd_msg);
             g.vdd_enabled_by_us = false;

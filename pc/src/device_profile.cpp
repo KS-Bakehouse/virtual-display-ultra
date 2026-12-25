@@ -314,7 +314,7 @@ bool ScanConnectedDeviceProfile(DeviceProfile& out_profile, std::wstring& out_lo
 
     unsigned long ec = 0;
     std::wstring props = RunProcessCapture(
-        L"\"" + adb + L"\" -s \"" + serial + L"\" shell \"echo MFR=$(getprop ro.product.manufacturer); echo MODEL=$(getprop ro.product.model); echo MARKET=$(getprop ro.product.marketname); echo ---WMSIZE---; wm size; echo ---DISPLAY---; dumpsys display\"",
+        L"\"" + adb + L"\" -s \"" + serial + L"\" shell \"echo MFR=$(getprop ro.product.manufacturer); echo MODEL=$(getprop ro.product.model); echo MARKET=$(getprop ro.product.marketname); echo MARKET2=$(getprop ro.config.marketing_name); echo MARKET3=$(getprop ro.vendor.oplus.market.name); echo MARKET4=$(getprop ro.vivo.market.name); echo ---WMSIZE---; wm size; echo ---DISPLAY---; dumpsys display\"",
         ec);
     if (ec != 0 || props.empty()) {
         out_log = L"ADB 读取设备屏幕信息失败。";
@@ -324,6 +324,9 @@ bool ScanConnectedDeviceProfile(DeviceProfile& out_profile, std::wstring& out_lo
     p.manufacturer = ReadLineValue(props, L"MFR=");
     p.model = ReadLineValue(props, L"MODEL=");
     p.market_name = ReadLineValue(props, L"MARKET=");
+    if (p.market_name.empty()) p.market_name = ReadLineValue(props, L"MARKET2=");
+    if (p.market_name.empty()) p.market_name = ReadLineValue(props, L"MARKET3=");
+    if (p.market_name.empty()) p.market_name = ReadLineValue(props, L"MARKET4=");
 
     std::wstring wm_part;
     std::wstring disp_part;
@@ -338,10 +341,10 @@ bool ScanConnectedDeviceProfile(DeviceProfile& out_profile, std::wstring& out_lo
 
     ParseDisplayMetrics(disp_part, wm_part, p);
 
-    // Check hardware decoder support (HEVC / AV1) quickly.
+    // Check hardware decoder support (HEVC / AV1) across all Android OEMs (vendor XML + dumpsys fallback).
     unsigned long ec_mc = 0;
     std::wstring codecs = RunProcessCapture(
-        L"\"" + adb + L"\" -s \"" + serial + L"\" shell \"grep -iE 'hevc|av01|av1' /vendor/etc/media_codecs*.xml 2>/dev/null | head -n 20\"",
+        L"\"" + adb + L"\" -s \"" + serial + L"\" shell \"(grep -iE 'hevc|av01|av1' /vendor/etc/media_codecs*.xml /odm/etc/media_codecs*.xml 2>/dev/null; dumpsys media.player 2>/dev/null | grep -iE 'video/hevc|video/av01|av1\\.decoder|hevc\\.decoder') | head -n 40\"",
         ec_mc);
     std::wstring codecs_lo = ToLower(codecs);
     p.supports_hevc = true; // Universal baseline on modern Android 10+ tablets/phones
