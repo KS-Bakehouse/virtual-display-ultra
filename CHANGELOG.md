@@ -1,0 +1,33 @@
+# Changelog
+
+All notable changes to **Virtual Display Ultra** are documented in this file.
+
+## [v0.5.0] - 2026-12-26
+
+### Added
+- **GitHub Actions CI** (`.github/workflows/ci.yml`): automated builds for Windows PC (`MSVC C++20 Release`) and Android (`JDK 17 / Gradle 8.4 Debug APK`) with uploaded artifacts.
+- **Universal Android SoC 3-tier decoder fallback** (`StreamClient.kt`): prefers explicit hardware `.low_latency` decoder, falls back to platform default low-latency, then safe baseline format (Qualcomm / MediaTek / Exynos / Kirin / Tensor).
+- **DXGI rotation & aspect-ratio preservation** (`hdr_converter.{h,cpp}`, `capture.{h,cpp}`): handles `DXGI_MODE_ROTATION` (0/90/180/270°) and letterbox/pillarbox scaling with aligned logical cursor coordinates.
+- **Multi-display virtual-screen detection** (`capture.cpp`, `session.cpp`, `main.cpp`): detects `MttVDD` via adapter `DeviceString` and monitor `DeviceID` (`MONITOR\MTT1337`), labels `[VIRTUAL]` / `[虚拟副屏]`, and prioritizes virtual displays over physical secondary monitors.
+- **Multi-OEM tablet profiling** (`device_profile.cpp`): reads marketing names across Xiaomi, Huawei/Honor, OPPO/OnePlus, vivo/iQOO, Samsung, Lenovo, Pixel, plus `dumpsys media.player` decoder fallback.
+- **Verified on NVIDIA RTX 5060 Laptop + Xiaomi Pad 8 Pro (`25091RP04C`, Android 17 / HyperOS 4.0)**: `120.0 fps` locked, `enc = 0.26~0.36 ms`, `c2.qti.hevc.decoder.low_latency` (`8 ms`), `554,000 ms` zero-stutter (`stuck=0`).
+
+### Changed
+- **Long GOP (10s) & IDR throttle** (`encoder.cpp`, `StreamClient.kt`): raised `CODECAPI_AVEncMPVGOPSize` from `fps * 2` to `fps * 10` and added `500 ms` cooldown on auto-IDR requests to remove periodic 2-second bitrate spikes.
+- **Android UI (`0.5.0-ultra`, `versionCode=5`)**: dynamic refresh-rate chips (supports `144 Hz`), dynamic notch-safe label (removes hardcoded `3200×2092`), dark-mode HDR preset & switch contrast fixes, `sensorLandscape` rotation, app label renamed to `Virtual Display Ultra`, friendly Chinese disconnect messages.
+- **Opt-in Windows Startup & clean exit** (`gui_main.cpp`): no longer silently writes `HKCU\...\Run` on first launch; disables active `MttVDD` on full exit when auto-manage is enabled; only resizes virtual displays; discovers Release-bundled `VirtualDisplayUltra*.apk` beside the exe.
+- **VDD script compatibility** (`scripts/vdd_control.ps1`): preserves `VirtualDisplayDriver v26.x` nested `<colour>/<cursor>/<logging>` XML schema and avoids hardcoding `ROOT\DISPLAY\0002`.
+
+### Fixed
+- Removed hardcoded developer paths (`D:\tool\...`, `d:\1\antigravity\...`) across `session.cpp`, `vdd.cpp`, `scripts/env.ps1`, `scripts/run_mvp.ps1`, and `scripts/probe_env.ps1`.
+- Fixed CLI Chinese log truncation/blanks by switching console output to UTF-8 (`main.cpp`).
+- Fixed `--test-hdr` ignoring `--output <idx>` (`main.cpp`).
+- Fixed GUI resetting user display selection before start and ignoring display dropdown changes while streaming (`gui_main.cpp`).
+- Fixed `ROTATE90/ROTATE270` UV mapping inversion verified on a real portrait monitor (`hdr_converter.cpp`).
+- Updated default `scripts/package_release.ps1` version to `v0.5.0` and cleaned remaining `PadDisplay` legacy strings.
+
+### Migration Note
+- Because `v0.4.0` and `v0.5.0` CI builds use different debug signing keys, uninstall the old `PadDisplay` app before installing `VirtualDisplayUltra-v0.5.0.apk`.
+
+## [v0.4.0] - 2026-12-25
+- Initial public release: ADB auto-profiling, 10-bit HDR P010 pipeline, DXGI hardware cursor compositing, USB auto-start, and in-app APK updater (verified on AMD RX 9070 XT + Xiaomi Pad 7 Ultra).

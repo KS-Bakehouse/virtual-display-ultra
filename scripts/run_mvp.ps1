@@ -57,11 +57,11 @@ if ($InstallApk) {
         Write-Error "Android APK not found: $apkPath"
         exit 1
     }
-    Write-Output "Attempting adb install to Xiaomi Pad 7 Ultra..."
+    Write-Output "Attempting adb install to connected Android device..."
     $installOut = & $adbExe install -r $apkPath 2>&1 | Out-String
     Write-Output $installOut
     if ($LASTEXITCODE -eq 0 -and $installOut -match "Success") {
-        Write-Output "APK installed successfully! Launching PadDisplay..."
+        Write-Output "APK installed successfully! Launching Virtual Display Ultra..."
         & $adbExe shell am start -n "com.paddisplay.client/.MainActivity"
     } elseif ($installOut -match "INSTALL_FAILED_USER_RESTRICTED") {
         Write-Output "------------------------------------------------------------"
@@ -69,12 +69,12 @@ if ($InstallApk) {
         Write-Output "正在自动推送更新包至平板 App 内部与 Download 目录..."
         & $adbExe shell "mkdir -p /sdcard/Android/data/com.paddisplay.client/files" | Out-Null
         & $adbExe push $apkPath "/sdcard/Android/data/com.paddisplay.client/files/update.apk"
-        & $adbExe push $apkPath "/sdcard/Download/PadDisplay.apk"
+        & $adbExe push $apkPath "/sdcard/Download/VirtualDisplayUltra.apk"
         & $adbExe shell "input keyevent KEYCODE_WAKEUP" | Out-Null
         & $adbExe shell am start -n "com.paddisplay.client/.MainActivity" --ez check_update true | Out-Null
         Write-Output ""
-        Write-Output "更新包已推送并唤起平板 App：直接在 PadDisplay 内点击绿色『安装已推送更新』即可！"
-        Write-Output "（如当前平板还是老版本 App，先从「文件管理 -> Download」最后手动装一次 PadDisplay.apk。）"
+        Write-Output "更新包已推送并唤起平板 App：直接在 Virtual Display Ultra 内点击『安装已推送更新』即可！"
+        Write-Output "（如当前平板还是老版本 App，先从「文件管理 -> Download」最后手动装一次 VirtualDisplayUltra.apk。）"
         Write-Output "------------------------------------------------------------"
     } else {
         Write-Error "APK install failed (exit code $LASTEXITCODE)."

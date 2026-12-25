@@ -67,13 +67,12 @@ foreach ($t in $tools) {
 }
 
 $checkDirs = @(
-    "D:\tool\android-sdk",
-    "D:\tool\jdk-17",
-    "D:\tool\vs-buildtools",
     (Join-Path $env:LOCALAPPDATA "Android\Sdk"),
     "C:\Program Files\Microsoft Visual Studio",
     "C:\Program Files (x86)\Microsoft Visual Studio\Installer"
 )
+if ($env:ANDROID_HOME) { $checkDirs = @($env:ANDROID_HOME) + $checkDirs }
+if ($env:JAVA_HOME) { $checkDirs = @($env:JAVA_HOME) + $checkDirs }
 foreach ($dir in $checkDirs) {
     if (Test-Path $dir) {
         Write-Output ("DIR EXISTS: {0}" -f $dir)
@@ -85,24 +84,31 @@ foreach ($dir in $checkDirs) {
 if (-not $ProbeDevice) {
     Write-Output ""
     Write-Output "=== [5] ANDROID DEVICE PROBE ==="
-    Write-Output "Skipped (pass -ProbeDevice to query Xiaomi Pad 7 Ultra via read-only ADB)."
+    Write-Output "Skipped (pass -ProbeDevice to query connected Android device via read-only ADB)."
     exit 0
 }
 
 Write-Output ""
 Write-Output "=== [5] ANDROID DEVICE PROBE (READ-ONLY ADB) ==="
+$repoRoot = Split-Path -Parent $PSScriptRoot
 $adbPath = $null
-$adbCmd = Get-Command "adb" -ErrorAction SilentlyContinue
-if (Test-Path "D:\tool\android-sdk\platform-tools\adb.exe") {
-    $adbPath = "D:\tool\android-sdk\platform-tools\adb.exe"
-} elseif ($adbCmd) {
-    $adbPath = $adbCmd.Source
-} elseif (Test-Path "C:\Program Files\SuperDisplay\adb\adb.exe") {
-    $adbPath = "C:\Program Files\SuperDisplay\adb\adb.exe"
+$adbCandidates = @(
+    (Join-Path $repoRoot "adb.exe"),
+    (Join-Path $repoRoot "platform-tools\adb.exe"),
+    (Join-Path $env:LOCALAPPDATA "Android\Sdk\platform-tools\adb.exe")
+)
+if ($env:ANDROID_HOME) { $adbCandidates = @((Join-Path $env:ANDROID_HOME "platform-tools\adb.exe")) + $adbCandidates }
+if ($env:ANDROID_SDK_ROOT) { $adbCandidates = @((Join-Path $env:ANDROID_SDK_ROOT "platform-tools\adb.exe")) + $adbCandidates }
+foreach ($c in $adbCandidates) {
+    if ($c -and (Test-Path $c)) { $adbPath = $c; break }
+}
+if (-not $adbPath) {
+    $adbCmd = Get-Command "adb" -ErrorAction SilentlyContinue
+    if ($adbCmd) { $adbPath = $adbCmd.Source }
 }
 
 if (-not $adbPath) {
-    Write-Output "ADB not found in PATH or SuperDisplay folder."
+    Write-Output "ADB not found. Place adb.exe beside repo root, add to PATH, or set ANDROID_HOME."
     exit 1
 }
 
