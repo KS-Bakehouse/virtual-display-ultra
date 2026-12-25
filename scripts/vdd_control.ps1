@@ -16,9 +16,13 @@ param(
 $ErrorActionPreference = "Continue"
 
 function Get-VddDevice {
-    $dev = Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object {
-        $_.InstanceId -eq "ROOT\DISPLAY\0002" -or $_.FriendlyName -eq "Virtual Display Driver"
+    $all = Get-PnpDevice -Class Display -ErrorAction SilentlyContinue
+    $dev = $all | Where-Object {
+        $_.FriendlyName -eq "Virtual Display Driver" -or $_.FriendlyName -match "MttVDD"
     } | Select-Object -First 1
+    if (-not $dev) {
+        $dev = $all | Where-Object { $_.InstanceId -eq "ROOT\DISPLAY\0002" } | Select-Object -First 1
+    }
     return $dev
 }
 
@@ -107,11 +111,14 @@ function Write-CleanVddXml {
     }
 
     $supports110 = Test-IddCx110Supported -VddDir $VddDir
-    # Official v25.7.23 XML note: SDR10bit and HDRPlus conflict if BOTH are true!
+    # Official XML note: SDR10bit and HDRPlus conflict if BOTH are true!
     # Keep SDR10bit=false always, and only toggle HDRPlus=true when explicitly requested.
     $hdrStr = if ($RequestHdr) { "true" } else { "false" }
 
-    # Emit exact single-line XML layout matching original MttVDD vdd_settings.xml.bak.
+    # Detect v26.x+ nested schema (<colour>/<cursor>/<logging>) vs legacy v25.x flat <options> schema.
+    $existingRaw = if (Test-Path $XmlPath) { Get-Content -Path $XmlPath -Raw -Encoding UTF8 -ErrorAction SilentlyContinue } else { "" }
+    $useV26Schema = ($existingRaw -and ($existingRaw -match "<colour>"))
+
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.AppendLine('<?xml version="1.0" encoding="utf-8"?>')
     [void]$sb.AppendLine('<vdd_settings>')
@@ -123,11 +130,17 @@ function Write-CleanVddXml {
         [void]$sb.AppendLine(("    <resolution><width>{0}</width><height>{1}</height><refresh_rate>{2}</refresh_rate></resolution>" -f $item.W, $item.H, $item.R))
     }
     [void]$sb.AppendLine('  </resolutions>')
-    [void]$sb.AppendLine('  <options>')
-    [void]$sb.AppendLine('    <CustomEdid>false</CustomEdid><PreventSpoof>false</PreventSpoof><EdidCeaOverride>false</EdidCeaOverride>')
-    [void]$sb.AppendLine(("    <HardwareCursor>true</HardwareCursor><SDR10bit>false</SDR10bit><HDRPlus>{0}</HDRPlus>" -f $hdrStr))
-    [void]$sb.AppendLine('    <logging>false</logging><debuglogging>false</debuglogging>')
-    [void]$sb.AppendLine('  </options>')
+    if ($useV26Schema) {
+        [void]$sb.AppendLine('  <logging><SendLogsThroughPipe>true</SendLogsThroughPipe><logging>false</logging><debuglogging>false</debuglogging></logging>')
+        [void]$sb.AppendLine(("  <colour><SDR10bit>false</SDR10bit><HDRPlus>{0}</HDRPlus><ColourFormat>RGB</ColourFormat></colour>" -f $hdrStr))
+        [void]$sb.AppendLine('  <cursor><HardwareCursor>true</HardwareCursor><CursorMaxX>128</CursorMaxX><CursorMaxY>128</CursorMaxY><AlphaCursorSupport>true</AlphaCursorSupport></cursor>')
+    } else {
+        [void]$sb.AppendLine('  <options>')
+        [void]$sb.AppendLine('    <CustomEdid>false</CustomEdid><PreventSpoof>false</PreventSpoof><EdidCeaOverride>false</EdidCeaOverride>')
+        [void]$sb.AppendLine(("    <HardwareCursor>true</HardwareCursor><SDR10bit>false</SDR10bit><HDRPlus>{0}</HDRPlus>" -f $hdrStr))
+        [void]$sb.AppendLine('    <logging>false</logging><debuglogging>false</debuglogging>')
+        [void]$sb.AppendLine('  </options>')
+    }
     [void]$sb.AppendLine('</vdd_settings>')
 
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)

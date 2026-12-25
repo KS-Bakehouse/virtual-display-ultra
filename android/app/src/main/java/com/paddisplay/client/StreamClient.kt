@@ -192,32 +192,73 @@ class StreamClient(
             Protocol.CODEC_AV1_8BIT, Protocol.CODEC_AV1_10BIT -> "video/av01"
             else -> "video/hevc"
         }
-        val mc = createPreferredDecoder(mime)
-        val format = MediaFormat.createVideoFormat(mime, width, height).apply {
-            setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-            setInteger(MediaFormat.KEY_PRIORITY, 0)
-            setInteger(MediaFormat.KEY_OPERATING_RATE, hz)
-            setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
-            when (hdrMode) {
-                Protocol.HDR_MODE_HDR10_PQ, Protocol.HDR_MODE_HDR10_PLUS -> {
-                    setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
-                    setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_ST2084)
-                    setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, buildCta861StaticInfo(peakNits, maxFallNits))
+
+        fun buildFormat(useLowLatency: Boolean, useOperatingRate: Boolean): MediaFormat {
+            return MediaFormat.createVideoFormat(mime, width, height).apply {
+                if (useLowLatency) {
+                    setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                    setInteger(MediaFormat.KEY_PRIORITY, 0)
                 }
-                Protocol.HDR_MODE_HLG -> {
-                    setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
-                    setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_HLG)
-                    setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, buildCta861StaticInfo(peakNits, maxFallNits))
+                if (useOperatingRate) {
+                    setInteger(MediaFormat.KEY_OPERATING_RATE, hz)
                 }
-                else -> {
-                    setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
-                    setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                when (hdrMode) {
+                    Protocol.HDR_MODE_HDR10_PQ, Protocol.HDR_MODE_HDR10_PLUS -> {
+                        setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
+                        setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_ST2084)
+                        setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, buildCta861StaticInfo(peakNits, maxFallNits))
+                    }
+                    Protocol.HDR_MODE_HLG -> {
+                        setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
+                        setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_HLG)
+                        setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, buildCta861StaticInfo(peakNits, maxFallNits))
+                    }
+                    else -> {
+                        setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                        setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                    }
                 }
             }
         }
-        mc.configure(format, surface, null, 0)
-        mc.start()
-        decoder = mc
+
+        // 3-tier universal decoder fallback for Qualcomm / MediaTek / Exynos / Kirin / Tensor SoCs:
+        // Tier 1: explicit .low_latency HW decoder + low-latency + operating-rate
+        // Tier 2: default platform decoder + low-latency + operating-rate
+        // Tier 3: default platform decoder with basic safe format (no low-latency/operating-rate hints)
+        val attempts: List<() -> MediaCodec> = listOf(
+            {
+                val c = createPreferredDecoder(mime)
+                c.configure(buildFormat(useLowLatency = true, useOperatingRate = true), surface, null, 0)
+                c.start()
+                c
+            },
+            {
+                val c = MediaCodec.createDecoderByType(mime)
+                c.configure(buildFormat(useLowLatency = true, useOperatingRate = true), surface, null, 0)
+                c.start()
+                c
+            },
+            {
+                val c = MediaCodec.createDecoderByType(mime)
+                c.configure(buildFormat(useLowLatency = false, useOperatingRate = false), surface, null, 0)
+                c.start()
+                c
+            },
+        )
+
+        var mc: MediaCodec? = null
+        var lastErr: Exception? = null
+        for (attempt in attempts) {
+            try {
+                mc = attempt()
+                break
+            } catch (e: Exception) {
+                lastErr = e
+            }
+        }
+        val activeMc = mc ?: throw (lastErr ?: IllegalStateException("Unable to configure decoder for $mime"))
+        decoder = activeMc
         activeCodec = codec
         activeWidth = width
         activeHeight = height
@@ -227,7 +268,7 @@ class StreamClient(
         activeMaxFallNits = maxFallNits
         activeSdrWhiteNits = sdrWhiteNits
         onActiveStreamFormat(hdrMode, peakNits, maxFallNits, sdrWhiteNits)
-        return mc
+        return activeMc
     }
 
     private fun codecLabelOf(codec: Int): String = when (codec) {

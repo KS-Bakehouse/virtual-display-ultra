@@ -254,11 +254,21 @@ bool EnableVirtualDisplay(
     bool found_secondary = false;
     for (int i = 0; i < 16; ++i) {
         auto displays = EnumerateDisplays();
+        // Prefer MttVDD virtual display so we never alter a physical secondary monitor's mode.
         for (const auto& d : displays) {
-            if (!d.is_primary) {
+            if (d.is_virtual) {
                 secondary = d;
                 found_secondary = true;
                 break;
+            }
+        }
+        if (!found_secondary) {
+            for (const auto& d : displays) {
+                if (!d.is_primary) {
+                    secondary = d;
+                    found_secondary = true;
+                    break;
+                }
             }
         }
         if (found_secondary) break;

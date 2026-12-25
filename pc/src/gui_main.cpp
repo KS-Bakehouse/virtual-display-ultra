@@ -248,11 +248,28 @@ bool SetAutoStartEnabled(bool enable, std::wstring& out_err) {
 }
 
 std::wstring DefaultApkPath() {
-    std::wstring path = ExePath();
-    // pc\build\PadDisplay.exe -> ..\..\android\app\build\outputs\apk\debug\app-debug.apk
+    std::wstring exe = ExePath();
+    auto slash = exe.find_last_of(L"\\/");
+    std::wstring exe_dir = (slash != std::wstring::npos) ? exe.substr(0, slash) : L".";
+
+    // 1. Check Release-bundled APK beside VirtualDisplayUltra.exe (VirtualDisplayUltra*.apk or app-debug.apk)
+    WIN32_FIND_DATAW fd{};
+    HANDLE hf = FindFirstFileW((exe_dir + L"\\VirtualDisplayUltra*.apk").c_str(), &fd);
+    if (hf != INVALID_HANDLE_VALUE) {
+        std::wstring found = exe_dir + L"\\" + fd.cFileName;
+        FindClose(hf);
+        return found;
+    }
+    std::wstring beside_debug = exe_dir + L"\\app-debug.apk";
+    if (GetFileAttributesW(beside_debug.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return beside_debug;
+    }
+
+    // 2. Fallback to developer repo build output path
+    std::wstring path = exe;
     for (int i = 0; i < 3; ++i) {
-        auto slash = path.find_last_of(L"\\/");
-        if (slash != std::wstring::npos) path = path.substr(0, slash);
+        auto s = path.find_last_of(L"\\/");
+        if (s != std::wstring::npos) path = path.substr(0, s);
     }
     return path + L"\\android\\app\\build\\outputs\\apk\\debug\\app-debug.apk";
 }
@@ -279,8 +296,8 @@ void LoadSettings() {
     g.auto_start_on_usb = GetPrivateProfileIntW(L"Startup", L"AutoStartOnUsb", 1, ini.c_str()) != 0;
     g.auto_profile_match = GetPrivateProfileIntW(L"Startup", L"AutoProfileMatch", 1, ini.c_str()) != 0;
     if (auto_start_init == 0) {
-        std::wstring err;
-        g.auto_start = SetAutoStartEnabled(true, err);
+        // Opt-in only: never silently add to Windows Startup registry on first launch.
+        g.auto_start = IsAutoStartEnabled();
         WritePrivateProfileStringW(L"Startup", L"AutoStartInitialized", L"1", ini.c_str());
         WritePrivateProfileStringW(L"Startup", L"AutoStartOnUsb", g.auto_start_on_usb ? L"1" : L"0", ini.c_str());
         WritePrivateProfileStringW(L"Startup", L"AutoProfileMatch", g.auto_profile_match ? L"1" : L"0", ini.c_str());
@@ -345,7 +362,7 @@ void AddItems(HWND cmb, const std::vector<const wchar_t*>& items) {
 void TargetSizeForLayout(proto::DisplayLayoutMode layout, uint32_t& out_w, uint32_t& out_h) {
     uint32_t base_w = g.active_profile.panel_width > 0 ? g.active_profile.panel_width : 3200u;
     uint32_t base_h = g.active_profile.panel_height > 0 ? g.active_profile.panel_height : 2136u;
-    uint32_t notch = g.active_profile.notch_top_px > 0 ? g.active_profile.notch_top_px : 44u;
+    uint32_t notch = g.active_profile.locked ? g.active_profile.notch_top_px : 44u;
     if (layout == proto::DisplayLayoutMode::NotchSafe) {
         out_w = base_w & ~1u;
         out_h = (base_h > notch ? (base_h - notch) : base_h) & ~1u;
@@ -363,12 +380,16 @@ void UpdateLayoutComboLabels() {
     int prev = static_cast<int>(g.settings.layout);
     uint32_t base_w = g.active_profile.panel_width > 0 ? g.active_profile.panel_width : 3200u;
     uint32_t base_h = g.active_profile.panel_height > 0 ? g.active_profile.panel_height : 2136u;
-    uint32_t notch = g.active_profile.notch_top_px > 0 ? g.active_profile.notch_top_px : 44u;
+    uint32_t notch = g.active_profile.locked ? g.active_profile.notch_top_px : 44u;
     uint32_t safe_h = (base_h > notch ? (base_h - notch) : base_h) & ~1u;
 
     wchar_t full_lbl[96]{}, notch_lbl[96]{}, port_lbl[96]{};
     _snwprintf_s(full_lbl, _TRUNCATE, L"满屏铺满 (%ux%u)", base_w, base_h);
-    _snwprintf_s(notch_lbl, _TRUNCATE, L"避刘海安全区 (%ux%u)", base_w, safe_h);
+    if (g.active_profile.locked && notch == 0) {
+        _snwprintf_s(notch_lbl, _TRUNCATE, L"避刘海安全区 (无刘海 %ux%u)", base_w, base_h);
+    } else {
+        _snwprintf_s(notch_lbl, _TRUNCATE, L"避刘海安全区 (%ux%u)", base_w, safe_h);
+    }
     _snwprintf_s(port_lbl, _TRUNCATE, L"竖屏 (%ux%u)", base_h, base_w);
     AddItems(g.cmb_layout, { full_lbl, notch_lbl, port_lbl });
     SendMessageW(g.cmb_layout, CB_SETCURSEL, prev, 0);
@@ -619,12 +640,12 @@ void ApplyProfileToUi(const DeviceProfile& prof, bool try_apply_display_mode) {
         uint32_t tw = prof.panel_width, th = prof.panel_height;
         TargetSizeForLayout(g.settings.layout, tw, th);
         for (const auto& d : g.displays) {
-            if (!d.is_primary) {
+            if (d.is_virtual) {
                 std::wstring mode_msg;
                 if (ApplyDisplayMode(d.device_name, tw, th, prof.max_refresh_hz, mode_msg)) {
                     AppendLog(L"[档案] " + mode_msg);
                 } else {
-                    AppendLog(L"[档案] 2号副屏尚未包含新分辨率 " + std::to_wstring(tw) + L"x" + std::to_wstring(th) + L"，请点击一次「启用虚拟副屏」注册。");
+                    AppendLog(L"[档案] 虚拟副屏尚未包含新分辨率 " + std::to_wstring(tw) + L"x" + std::to_wstring(th) + L"，请点击一次「启用虚拟副屏」注册。");
                 }
                 break;
             }
@@ -1315,7 +1336,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         RemoveTrayIcon();
         g.session.Stop();
-        if (g.auto_manage_vdd && g.vdd_enabled_by_us) {
+        bool has_active_vdd = false;
+        for (const auto& d : g.displays) {
+            if (d.is_virtual) { has_active_vdd = true; break; }
+        }
+        if (g.auto_manage_vdd && (g.vdd_enabled_by_us || has_active_vdd)) {
             std::wstring vdd_msg;
             DisableVirtualDisplay(vdd_msg);
             g.vdd_enabled_by_us = false;
