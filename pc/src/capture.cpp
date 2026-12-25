@@ -27,6 +27,7 @@ bool LooksLikeVirtualDisplayName(const std::wstring& s) {
     });
     return lo.find(L"virtual display") != std::wstring::npos ||
            lo.find(L"mttvdd") != std::wstring::npos ||
+           lo.find(L"mtt1337") != std::wstring::npos ||
            lo.find(L"iddsample") != std::wstring::npos;
 }
 
@@ -72,10 +73,26 @@ std::vector<DisplayInfo> EnumerateDisplays() {
             info.rotation = RotationToIndex(odesc.Rotation);
 
             if (!info.is_virtual) {
-                DISPLAY_DEVICEW dd{};
-                dd.cb = sizeof(dd);
-                if (EnumDisplayDevicesW(info.device_name.c_str(), 0, &dd, 0)) {
-                    info.is_virtual = LooksLikeVirtualDisplayName(dd.DeviceString);
+                DISPLAY_DEVICEW adp{};
+                adp.cb = sizeof(adp);
+                for (DWORD di = 0; EnumDisplayDevicesW(nullptr, di, &adp, 0); ++di) {
+                    if (info.device_name == adp.DeviceName) {
+                        if (LooksLikeVirtualDisplayName(adp.DeviceString) ||
+                            LooksLikeVirtualDisplayName(adp.DeviceID)) {
+                            info.is_virtual = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            if (!info.is_virtual) {
+                DISPLAY_DEVICEW mon{};
+                mon.cb = sizeof(mon);
+                if (EnumDisplayDevicesW(info.device_name.c_str(), 0, &mon, 0)) {
+                    if (LooksLikeVirtualDisplayName(mon.DeviceString) ||
+                        LooksLikeVirtualDisplayName(mon.DeviceID)) {
+                        info.is_virtual = true;
+                    }
                 }
             }
 
