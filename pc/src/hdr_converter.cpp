@@ -255,11 +255,11 @@ float3 SampleDesktop(float2 out_uv) {
 
     float2 tex_uv = logical_uv;
     if (rotation == 1) {
-        tex_uv = float2(1.0 - logical_uv.y, logical_uv.x);
+        tex_uv = float2(logical_uv.y, 1.0 - logical_uv.x);
     } else if (rotation == 2) {
         tex_uv = float2(1.0 - logical_uv.x, 1.0 - logical_uv.y);
     } else if (rotation == 3) {
-        tex_uv = float2(logical_uv.y, 1.0 - logical_uv.x);
+        tex_uv = float2(1.0 - logical_uv.y, logical_uv.x);
     }
 
     float3 rgb = SrcTex.SampleLevel(LinearSamp, tex_uv, 0).rgb;
