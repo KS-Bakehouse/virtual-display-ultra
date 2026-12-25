@@ -405,20 +405,38 @@ void UpdateVddStatusLabel() {
 }
 
 void RefreshDisplays() {
+    int prev_sel = g.settings.output_index;
     g.displays = EnumerateDisplays();
     SendMessageW(g.cmb_display, CB_RESETCONTENT, 0, 0);
-    int select_idx = 0;
+    int select_idx = -1;
     for (size_t i = 0; i < g.displays.size(); ++i) {
         const auto& d = g.displays[i];
+        const wchar_t* tag = d.is_virtual ? L"[虚拟副屏]" : (d.is_primary ? L"[主屏]" : L"[副屏]");
         wchar_t buf[256]{};
         _snwprintf_s(buf, _TRUNCATE, L"[%zu] %s  %ux%u  (%s) %s",
-            i, d.device_name.c_str(), d.width, d.height, d.adapter_name.c_str(),
-            d.is_primary ? L"[主屏]" : L"[副屏]");
+            i, d.device_name.c_str(), d.width, d.height, d.adapter_name.c_str(), tag);
         SendMessageW(g.cmb_display, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(buf));
-        if (!d.is_primary) select_idx = static_cast<int>(i);
     }
     if (!g.displays.empty()) {
+        // Keep the user's explicit display selection if still valid.
+        if (prev_sel >= 0 && prev_sel < static_cast<int>(g.displays.size())) {
+            select_idx = prev_sel;
+        } else {
+            // Otherwise prefer virtual display, then first secondary, then primary.
+            for (size_t i = 0; i < g.displays.size(); ++i) {
+                if (g.displays[i].is_virtual) { select_idx = static_cast<int>(i); break; }
+            }
+            if (select_idx < 0) {
+                for (size_t i = 0; i < g.displays.size(); ++i) {
+                    if (!g.displays[i].is_primary) { select_idx = static_cast<int>(i); break; }
+                }
+            }
+            if (select_idx < 0) select_idx = 0;
+        }
+        bool was_updating = g.updating_ui;
+        g.updating_ui = true;
         SendMessageW(g.cmb_display, CB_SETCURSEL, select_idx, 0);
+        g.updating_ui = was_updating;
         g.settings.output_index = select_idx;
     }
     if (g.lbl_vdd_status) {
@@ -950,7 +968,25 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         int id = LOWORD(wParam);
         int code = HIWORD(wParam);
         if (code == CBN_SELCHANGE) {
+            int prev_output = g.settings.output_index;
             ReadSettingsFromUi();
+            if (id == ID_CMB_DISPLAY && g.session.IsRunning() && g.settings.output_index != prev_output) {
+                AppendLog(L"[显示] 检测到切换采集显示器，正在重启串流并重连平板...");
+                g.session.Stop();
+                g.settings.allow_primary_fallback = true;
+                if (g.session.Start(g.settings)) {
+                    SetWindowTextW(g.btn_start_stop, L"停止服务");
+                    if (g.settings.auto_adb_reverse) {
+                        std::thread([]() {
+                            Sleep(450);
+                            std::wstring log;
+                            LaunchTabletClientAutoConnect(log);
+                            auto* msg = new std::wstring(std::move(log));
+                            PostMessageW(g.hwnd, WM_APP_LOG, 0, reinterpret_cast<LPARAM>(msg));
+                        }).detach();
+                    }
+                }
+            }
             return 0;
         }
         switch (id) {
