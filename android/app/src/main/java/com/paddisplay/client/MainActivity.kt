@@ -1,0 +1,857 @@
+package com.paddisplay.client
+
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import java.io.File
+import android.view.Gravity
+import android.view.Surface
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.view.View
+import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.SeekBar
+import android.widget.Switch
+import android.widget.TextView
+
+class MainActivity : Activity(), SurfaceHolder.Callback {
+
+    private val prefs by lazy { getSharedPreferences("paddisplay_prefs", Context.MODE_PRIVATE) }
+
+    // Runtime user settings (persisted)
+    private var layoutMode = Protocol.LAYOUT_FULL_BLEED
+    private var targetHz = 120
+    private var hdrMode = Protocol.HDR_MODE_SDR
+    private var peakNits = 1000
+    private var maxFallNits = 600
+    private var sdrWhiteNits = 200
+    private var audioMode = Protocol.AUDIO_OFF
+    private var audioFormat = Protocol.AUDIO_FMT_OPUS
+    private var inputMode = Protocol.INPUT_OFF // Strictly non-resident default
+    private var gameGuardEnabled = true
+
+    private var safeInsetTopPx = 0
+    private var surfaceReady = false
+    private var client: StreamClient? = null
+    private var isConnected = false
+    private var activeStreamHdrMode = Protocol.HDR_MODE_SDR
+    private var pendingAutoConnect = false
+    private var autoConnectRetriesLeft = 0
+    private val uiHandler = Handler(Looper.getMainLooper())
+
+    // Views
+    private lateinit var rootLayout: FrameLayout
+    private lateinit var surfaceView: SurfaceView
+    private lateinit var controlOverlay: LinearLayout
+    private lateinit var floatingPill: Button
+
+    private lateinit var statusBadge: TextView
+    private lateinit var telemetryText: TextView
+    private lateinit var connectBtn: Button
+    private lateinit var updateBtn: Button
+
+    private lateinit var layoutBtns: List<Button>
+    private lateinit var hzBtns: List<Button>
+    private lateinit var hdrBtns: List<Button>
+    private lateinit var audioBtns: List<Button>
+    private lateinit var audioFmtBtns: List<Button>
+    private lateinit var inputBtns: List<Button>
+    private lateinit var gameGuardSwitch: Switch
+
+    private lateinit var peakSeek: SeekBar
+    private lateinit var peakValText: TextView
+    private lateinit var fallSeek: SeekBar
+    private lateinit var fallValText: TextView
+    private lateinit var sdrSeek: SeekBar
+    private lateinit var sdrValText: TextView
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        loadPrefs()
+
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        setShowWhenLocked(true)
+        setTurnScreenOn(true)
+        // Ensure /sdcard/Android/data/com.paddisplay.client/files exists for future in-app updates.
+        getExternalFilesDir(null)
+        pendingAutoConnect = (intent?.getBooleanExtra("auto_connect", false) == true)
+        val pendingCheckUpdate = (intent?.getBooleanExtra("check_update", false) == true)
+        applyDisplayWindowSettings()
+
+        rootLayout = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+
+        surfaceView = SurfaceView(this).apply {
+            holder.addCallback(this@MainActivity)
+            setOnClickListener {
+                if (controlOverlay.visibility == View.GONE) {
+                    floatingPill.visibility = if (floatingPill.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+                }
+            }
+        }
+        rootLayout.addView(surfaceView, matchParent())
+
+        controlOverlay = buildControlOverlay()
+        rootLayout.addView(controlOverlay, matchParent())
+
+        floatingPill = Button(this).apply {
+            text = "设置 / HUD"
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            background = roundRect(Color.argb(190, 24, 30, 40), 24f, Color.argb(120, 96, 165, 250))
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            visibility = View.GONE
+            setOnClickListener {
+                controlOverlay.visibility = View.VISIBLE
+                visibility = View.GONE
+            }
+        }
+        val pillLp = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP or Gravity.END,
+        ).apply {
+            topMargin = dp(18)
+            rightMargin = dp(20)
+        }
+        rootLayout.addView(floatingPill, pillLp)
+
+        setContentView(rootLayout)
+        enterImmersiveMode()
+
+        rootLayout.setOnApplyWindowInsetsListener { _, insets ->
+            insets.displayCutout?.let { safeInsetTopPx = it.safeInsetTop }
+            applySurfacePadding()
+            insets
+        }
+
+        syncAllButtons()
+        refreshUpdateButton()
+        if (pendingCheckUpdate) {
+            uiHandler.postDelayed({
+                controlOverlay.visibility = View.VISIBLE
+                floatingPill.visibility = View.GONE
+                installPushedUpdate()
+            }, 300)
+        }
+
+        client = StreamClient(
+            surfaceProvider = { if (surfaceReady) surfaceView.holder.surface else null },
+            capsProvider = { readClientCaps() },
+            onStatus = { msg, connected ->
+                runOnUiThread {
+                    isConnected = connected
+                    applyDisplayWindowSettings()
+                    statusBadge.text = msg
+                    statusBadge.setTextColor(if (connected) Color.parseColor("#4ADE80") else Color.parseColor("#CBD5E1"))
+                    connectBtn.text = if (connected) "断开连接" else "连接电脑"
+                    if (connected) {
+                        autoConnectRetriesLeft = 0
+                        controlOverlay.visibility = View.GONE
+                        floatingPill.visibility = View.VISIBLE
+                    } else if (autoConnectRetriesLeft > 0 && surfaceReady && msg.startsWith("连接中断")) {
+                        autoConnectRetriesLeft--
+                        statusBadge.text = "正在自动重连电脑... (剩余重试 $autoConnectRetriesLeft)"
+                        uiHandler.postDelayed({
+                            if (!isConnected && surfaceReady) {
+                                client?.start()
+                            }
+                        }, 500)
+                    }
+                }
+            },
+            onStats = { fps, mbps, codec, res, hdrLabel ->
+                runOnUiThread {
+                    val audioLbl = if (audioMode == Protocol.AUDIO_OFF) "关" else "开"
+                    val penLbl = if (inputMode == Protocol.INPUT_OFF) "关" else "开"
+                    telemetryText.text = String.format(
+                        "%s | %s | %s\nFPS: %.1f  •  码率: %.1f Mbps\n声音: %s  •  手写笔: %s",
+                        res, codec, hdrLabel, fps, mbps, audioLbl, penLbl,
+                    )
+                    floatingPill.text = String.format("%.0f fps • %.0fM • %s • 设置", fps, mbps, hdrLabel)
+                }
+            },
+            onRemoteToggle = { tog ->
+                runOnUiThread { applyRemoteToggle(tog) }
+            },
+            onActiveStreamFormat = { actualHdrMode, pNits, _, sdrNits ->
+                runOnUiThread {
+                    activeStreamHdrMode = actualHdrMode
+                    peakNits = pNits.coerceIn(300, 1600)
+                    sdrWhiteNits = sdrNits.coerceIn(80, 400)
+                    if (actualHdrMode != Protocol.HDR_MODE_SDR) {
+                        hdrMode = actualHdrMode
+                        syncAllButtons()
+                    }
+                    applyDisplayWindowSettings()
+                }
+            },
+        )
+    }
+
+    private fun buildControlOverlay(): LinearLayout {
+        val overlay = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(Color.argb(232, 13, 17, 23))
+            setPadding(dp(24), dp(22), dp(24), dp(22))
+        }
+
+        // Left column: Status & Primary Actions
+        val leftCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundRect(Color.parseColor("#161B22"), 18f, Color.parseColor("#30363D"))
+            setPadding(dp(20), dp(20), dp(20), dp(20))
+        }
+
+        val title = TextView(this).apply {
+            text = "Virtual Display Ultra 副屏控制中心"
+            textSize = 20f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+        }
+        val subtitle = TextView(this).apply {
+            val bounds = windowManager.currentWindowMetrics.bounds
+            val dispHz = display?.let { StreamClient.roundHz(StreamClient.pickRefreshMode(it, 120)?.refreshRate ?: 120f) } ?: 120
+            text = "${Build.MODEL}  •  ${bounds.width()}×${bounds.height()} @ ${dispHz}Hz  •  USB"
+            textSize = 12f
+            setTextColor(Color.parseColor("#8B949E"))
+            setPadding(0, dp(4), 0, dp(16))
+        }
+
+        statusBadge = TextView(this).apply {
+            text = "待连接（请确保电脑端已启动 PadDisplay.exe）"
+            textSize = 13f
+            setTextColor(Color.parseColor("#CBD5E1"))
+            background = roundRect(Color.parseColor("#0D1117"), 10f, Color.parseColor("#30363D"))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+
+        telemetryText = TextView(this).apply {
+            text = "FPS: 0.0  •  码率: 0.0 Mbps\n声音: 关  •  手写笔: 关（非驻留）"
+            textSize = 13f
+            setTextColor(Color.parseColor("#93C5FD"))
+            setPadding(dp(4), dp(14), dp(4), dp(16))
+        }
+
+        connectBtn = primaryBtn("连接电脑") {
+            val c = client ?: return@primaryBtn
+            if (c.isRunning()) {
+                c.stop()
+                connectBtn.text = "连接电脑"
+            } else if (surfaceReady) {
+                c.start()
+                connectBtn.text = "断开连接"
+            }
+        }
+
+        val idrBtn = secondaryBtn("刷新关键帧 (IDR)") { client?.requestIdr() }
+        updateBtn = secondaryBtn("检查本地更新") { installPushedUpdate() }
+        val hideBtn = secondaryBtn("进入全屏画面") {
+            controlOverlay.visibility = View.GONE
+            floatingPill.visibility = View.VISIBLE
+        }
+
+        val note = TextView(this).apply {
+            text = "提示：点击画面任意处可显示/隐藏右上角浮球；音频与手写笔默认均关闭，不占用后台资源。"
+            textSize = 11f
+            setTextColor(Color.parseColor("#6E7681"))
+            setPadding(0, dp(14), 0, 0)
+        }
+
+        leftCol.addView(title)
+        leftCol.addView(subtitle)
+        leftCol.addView(statusBadge)
+        leftCol.addView(telemetryText)
+        leftCol.addView(connectBtn, lpMarginBottom(10))
+        leftCol.addView(idrBtn, lpMarginBottom(10))
+        leftCol.addView(updateBtn, lpMarginBottom(10))
+        leftCol.addView(hideBtn)
+        leftCol.addView(note)
+
+        // Right column: Scrollable manual settings
+        val rightScroll = ScrollView(this)
+        val rightCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), 0, dp(4), dp(12))
+        }
+
+        // Section 1: Display & Refresh
+        val secDisplay = card()
+        secDisplay.addView(sectionTitle("1. 屏幕布局与刷新率"))
+        val layoutRow = hRow()
+        val btnFull = chipBtn("满屏 (3200×2136)") { setLayoutMode(Protocol.LAYOUT_FULL_BLEED) }
+        val btnNotch = chipBtn("避刘海 (3200×2092)") { setLayoutMode(Protocol.LAYOUT_NOTCH_SAFE) }
+        val btnPort = chipBtn("竖屏") { setLayoutMode(Protocol.LAYOUT_PORTRAIT) }
+        layoutBtns = listOf(btnFull, btnNotch, btnPort)
+        layoutRow.addView(btnFull, chipLp())
+        layoutRow.addView(btnNotch, chipLp())
+        layoutRow.addView(btnPort, chipLp())
+        secDisplay.addView(layoutRow)
+
+        val hzRow = hRow(topMarginDp = 8)
+        val btn120 = chipBtn("120 Hz") { setRefreshRate(120) }
+        val btn90 = chipBtn("90 Hz") { setRefreshRate(90) }
+        val btn60 = chipBtn("60 Hz") { setRefreshRate(60) }
+        hzBtns = listOf(btn120, btn90, btn60)
+        hzRow.addView(btn120, chipLp())
+        hzRow.addView(btn90, chipLp())
+        hzRow.addView(btn60, chipLp())
+        secDisplay.addView(hzRow)
+        rightCol.addView(secDisplay, lpMarginBottom(12))
+
+        // Section 2: HDR & Luminance
+        val secHdr = card()
+        secHdr.addView(sectionTitle("2. HDR 标准与激发亮度"))
+        val hdrRow = hRow()
+        val bSdr = chipBtn("SDR") { setHdrMode(Protocol.HDR_MODE_SDR) }
+        val bHdr10 = chipBtn("HDR10") { setHdrMode(Protocol.HDR_MODE_HDR10_PQ) }
+        val bHlg = chipBtn("HLG") { setHdrMode(Protocol.HDR_MODE_HLG) }
+        val bHdr10p = chipBtn("HDR10+") { setHdrMode(Protocol.HDR_MODE_HDR10_PLUS) }
+        hdrBtns = listOf(bSdr, bHdr10, bHlg, bHdr10p)
+        hdrBtns.forEach { hdrRow.addView(it, chipLp()) }
+        secHdr.addView(hdrRow)
+
+        val presetRow = hRow(topMarginDp = 8)
+        presetRow.addView(chipBtn("护眼 500 nit") { applyLumPreset(500, 400) }, chipLp())
+        presetRow.addView(chipBtn("均衡 1000 nit") { applyLumPreset(1000, 650) }, chipLp())
+        presetRow.addView(chipBtn("极限 1600 nit") { applyLumPreset(1600, 900) }, chipLp())
+        secHdr.addView(presetRow)
+
+        val (peakRow, ps, pv) = sliderRow("峰值激发亮度", 300, 1600, peakNits) { v ->
+            peakNits = v
+            savePrefs()
+            applyDisplayWindowSettings()
+            client?.sendHdrLuminance(hdrMode, peakNits, maxFallNits, sdrWhiteNits)
+        }
+        peakSeek = ps; peakValText = pv
+        secHdr.addView(peakRow)
+
+        val (fallRow, fs, fv) = sliderRow("全屏持续亮度", 200, 900, maxFallNits) { v ->
+            maxFallNits = v
+            savePrefs()
+            client?.sendHdrLuminance(hdrMode, peakNits, maxFallNits, sdrWhiteNits)
+        }
+        fallSeek = fs; fallValText = fv
+        secHdr.addView(fallRow)
+
+        val (sdrRow, ss, sv) = sliderRow("SDR 白点亮度", 80, 400, sdrWhiteNits) { v ->
+            sdrWhiteNits = v
+            savePrefs()
+            applyDisplayWindowSettings()
+            client?.sendHdrLuminance(hdrMode, peakNits, maxFallNits, sdrWhiteNits)
+        }
+        sdrSeek = ss; sdrValText = sv
+        secHdr.addView(sdrRow)
+        rightCol.addView(secHdr, lpMarginBottom(12))
+
+        // Section 3: Audio
+        val secAudio = card()
+        secAudio.addView(sectionTitle("3. 声音设定（可彻底关闭）"))
+        val aRow = hRow()
+        val aOff = chipBtn("关闭 (零开销)") { setAudioMode(Protocol.AUDIO_OFF) }
+        val aTab = chipBtn("仅平板发声") { setAudioMode(Protocol.AUDIO_TABLET_ONLY) }
+        val aMir = chipBtn("同步发声") { setAudioMode(Protocol.AUDIO_MIRROR) }
+        audioBtns = listOf(aOff, aTab, aMir)
+        audioBtns.forEach { aRow.addView(it, chipLp()) }
+        secAudio.addView(aRow)
+
+        val afRow = hRow(topMarginDp = 8)
+        val afOpus = chipBtn("Opus 2.5ms") { setAudioFormat(Protocol.AUDIO_FMT_OPUS) }
+        val afPcm = chipBtn("无损 PCM 24-bit") { setAudioFormat(Protocol.AUDIO_FMT_PCM24) }
+        audioFmtBtns = listOf(afOpus, afPcm)
+        audioFmtBtns.forEach { afRow.addView(it, chipLp()) }
+        secAudio.addView(afRow)
+        rightCol.addView(secAudio, lpMarginBottom(12))
+
+        // Section 4: Stylus & Touch (non-resident)
+        val secInput = card()
+        secInput.addView(sectionTitle("4. 手写笔与触控（独立开关，严禁常驻）"))
+        val iRow1 = hRow()
+        val iOff = chipBtn("关闭 (非常驻)") { setInputMode(Protocol.INPUT_OFF) }
+        val iPen = chipBtn("仅手写笔") { setInputMode(Protocol.INPUT_STYLUS_ONLY) }
+        val iTouch = chipBtn("仅触控") { setInputMode(Protocol.INPUT_TOUCH_ONLY) }
+        val iBoth = chipBtn("笔+触控") { setInputMode(Protocol.INPUT_STYLUS_AND_TOUCH) }
+        inputBtns = listOf(iOff, iPen, iTouch, iBoth)
+        inputBtns.forEach { iRow1.addView(it, chipLp()) }
+        secInput.addView(iRow1)
+
+        gameGuardSwitch = Switch(this).apply {
+            text = "反作弊游戏保护模式（全屏游戏自动暂停输入）"
+            setTextColor(Color.parseColor("#E6EDF3"))
+            textSize = 12f
+            isChecked = gameGuardEnabled
+            setPadding(0, dp(10), 0, 0)
+            setOnCheckedChangeListener { _, checked ->
+                gameGuardEnabled = checked
+                savePrefs()
+                client?.sendGameGuard(checked)
+            }
+        }
+        secInput.addView(gameGuardSwitch)
+        rightCol.addView(secInput)
+
+        rightScroll.addView(rightCol)
+
+        val leftLp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.36f)
+        val rightLp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.64f)
+        overlay.addView(leftCol, leftLp)
+        overlay.addView(rightScroll, rightLp)
+        return overlay
+    }
+
+    private fun setLayoutMode(mode: Byte) {
+        layoutMode = mode
+        savePrefs()
+        applySurfacePadding()
+        syncAllButtons()
+        client?.sendToggleLayout(mode)
+    }
+
+    private fun setRefreshRate(hz: Int) {
+        targetHz = hz
+        savePrefs()
+        applyDisplayWindowSettings()
+        syncAllButtons()
+        client?.sendRefreshRate(hz)
+    }
+
+    private fun setHdrMode(mode: Int) {
+        hdrMode = mode
+        savePrefs()
+        applyDisplayWindowSettings()
+        syncAllButtons()
+        client?.sendHdrLuminance(hdrMode, peakNits, maxFallNits, sdrWhiteNits)
+    }
+
+    private fun applyLumPreset(peak: Int, fall: Int) {
+        peakNits = peak
+        maxFallNits = fall
+        peakSeek.progress = peak - 300
+        fallSeek.progress = fall - 200
+        peakValText.text = "$peak nit"
+        fallValText.text = "$fall nit"
+        savePrefs()
+        applyDisplayWindowSettings()
+        client?.sendHdrLuminance(hdrMode, peakNits, maxFallNits, sdrWhiteNits)
+    }
+
+    private fun setAudioMode(mode: Byte) {
+        audioMode = mode
+        savePrefs()
+        syncAllButtons()
+        client?.sendAudioMode(mode)
+    }
+
+    private fun setAudioFormat(fmt: Byte) {
+        audioFormat = fmt
+        savePrefs()
+        syncAllButtons()
+        client?.sendAudioFormat(fmt)
+    }
+
+    private fun setInputMode(mode: Byte) {
+        inputMode = mode
+        savePrefs()
+        syncAllButtons()
+        client?.sendInputMode(mode)
+    }
+
+    private fun applyRemoteToggle(tog: Protocol.FeatureToggle) {
+        when (tog.target) {
+            Protocol.TOGGLE_DISPLAY_LAYOUT -> {
+                layoutMode = tog.valueU8.toByte()
+                applySurfacePadding()
+            }
+            Protocol.TOGGLE_REFRESH_RATE -> if (tog.valueU16 > 0) {
+                targetHz = tog.valueU16
+                applyDisplayWindowSettings()
+            }
+            Protocol.TOGGLE_HDR_LUMINANCE -> {
+                hdrMode = tog.hdr.hdrMode
+                peakNits = tog.hdr.maxLuminanceNits.coerceIn(300, 1600)
+                maxFallNits = tog.hdr.maxFallNits.coerceIn(200, 900)
+                sdrWhiteNits = tog.hdr.sdrWhiteNits.coerceIn(80, 400)
+                peakSeek.progress = peakNits - 300
+                fallSeek.progress = maxFallNits - 200
+                sdrSeek.progress = sdrWhiteNits - 80
+                peakValText.text = "$peakNits nit"
+                fallValText.text = "$maxFallNits nit"
+                sdrValText.text = "$sdrWhiteNits nit"
+                applyDisplayWindowSettings()
+            }
+            Protocol.TOGGLE_AUDIO_MODE -> audioMode = tog.valueU8.toByte()
+            Protocol.TOGGLE_AUDIO_FORMAT -> audioFormat = tog.valueU8.toByte()
+            Protocol.TOGGLE_INPUT_MODE -> inputMode = tog.valueU8.toByte()
+            Protocol.TOGGLE_GAME_GUARD -> {
+                gameGuardEnabled = tog.valueU8 != 0
+                gameGuardSwitch.isChecked = gameGuardEnabled
+            }
+        }
+        savePrefs()
+        syncAllButtons()
+    }
+
+    private fun syncAllButtons() {
+        highlight(layoutBtns, layoutMode.toInt())
+        highlight(hzBtns, when (targetHz) { 90 -> 1; 60 -> 2; else -> 0 })
+        highlight(hdrBtns, hdrMode)
+        highlight(audioBtns, audioMode.toInt())
+        highlight(audioFmtBtns, audioFormat.toInt())
+        highlight(inputBtns, inputMode.toInt())
+    }
+
+    private fun highlight(btns: List<Button>, selectedIdx: Int) {
+        btns.forEachIndexed { idx, b ->
+            val active = idx == selectedIdx
+            b.background = roundRect(
+                if (active) Color.parseColor("#2563EB") else Color.parseColor("#21262D"),
+                10f,
+                if (active) Color.parseColor("#60A5FA") else Color.parseColor("#30363D"),
+            )
+            b.setTextColor(if (active) Color.WHITE else Color.parseColor("#C9D1D9"))
+        }
+    }
+
+    private fun applyDisplayWindowSettings() {
+        val lp = window.attributes
+        lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        display?.let { disp ->
+            StreamClient.pickRefreshMode(disp, targetHz)?.let { lp.preferredDisplayModeId = it.modeId }
+        }
+        // CRITICAL OVEREXPOSURE FIX:
+        // Only enable COLOR_MODE_HDR & headroom > 1.0 when the ACTUAL incoming video stream is 10-bit HDR!
+        // Never apply HDR headroom to an 8-bit SDR stream.
+        val useHdr = isConnected && activeStreamHdrMode != Protocol.HDR_MODE_SDR
+        window.colorMode = if (useHdr) ActivityInfo.COLOR_MODE_HDR else ActivityInfo.COLOR_MODE_DEFAULT
+        try {
+            val ratio = if (useHdr) {
+                (peakNits.toFloat() / sdrWhiteNits.coerceAtLeast(200).toFloat()).coerceIn(1.0f, 6.0f)
+            } else {
+                1.0f
+            }
+            val m = lp.javaClass.getMethod("setDesiredHdrHeadroom", Float::class.javaPrimitiveType)
+            m.invoke(lp, ratio)
+        } catch (_: Exception) {
+        }
+        window.attributes = lp
+        if (surfaceReady) {
+            try {
+                surfaceView.holder.surface.setFrameRate(targetHz.toFloat(), Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun applySurfacePadding() {
+        val topPad = if (layoutMode == Protocol.LAYOUT_NOTCH_SAFE) safeInsetTopPx else 0
+        val lp = surfaceView.layoutParams as FrameLayout.LayoutParams
+        if (lp.topMargin != topPad) {
+            lp.topMargin = topPad
+            surfaceView.layoutParams = lp
+        }
+    }
+
+    private fun enterImmersiveMode() {
+        window.setDecorFitsSystemWindows(false)
+        window.insetsController?.let { c ->
+            c.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+            c.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        }
+    }
+
+    private fun readClientCaps(): StreamClient.ClientCaps {
+        val bounds = windowManager.currentWindowMetrics.bounds
+        val metrics = resources.displayMetrics
+        val disp = display
+        val maxHz = if (disp != null) {
+            StreamClient.roundHz(StreamClient.pickRefreshMode(disp, 120)?.refreshRate ?: 120f)
+        } else 120
+        val hdrMask = if (disp != null) StreamClient.buildHdrMask(disp) else 0
+        val cutout = windowManager.currentWindowMetrics.windowInsets.displayCutout
+        val topInset = cutout?.safeInsetTop ?: safeInsetTopPx
+        return StreamClient.ClientCaps(
+            width = bounds.width(),
+            height = bounds.height(),
+            safeTop = topInset,
+            safeBottom = cutout?.safeInsetBottom ?: 0,
+            safeLeft = cutout?.safeInsetLeft ?: 0,
+            safeRight = cutout?.safeInsetRight ?: 0,
+            dpiX = metrics.xdpi.toInt(),
+            dpiY = metrics.ydpi.toInt(),
+            maxRefreshHz = maxHz,
+            hdrMask = hdrMask,
+            peakNits = peakNits,
+            maxFallNits = maxFallNits,
+        )
+    }
+
+    private fun loadPrefs() {
+        layoutMode = prefs.getInt("layoutMode", Protocol.LAYOUT_FULL_BLEED.toInt()).toByte()
+        targetHz = prefs.getInt("targetHz", 120)
+        hdrMode = prefs.getInt("hdrMode", Protocol.HDR_MODE_SDR)
+        peakNits = prefs.getInt("peakNits", 1000).coerceIn(300, 1600)
+        maxFallNits = prefs.getInt("maxFallNits", 600).coerceIn(200, 900)
+        sdrWhiteNits = prefs.getInt("sdrWhiteNits", 200).coerceIn(80, 400)
+        audioMode = prefs.getInt("audioMode", Protocol.AUDIO_OFF.toInt()).toByte()
+        audioFormat = prefs.getInt("audioFormat", Protocol.AUDIO_FMT_OPUS.toInt()).toByte()
+        inputMode = prefs.getInt("inputMode", Protocol.INPUT_OFF.toInt()).toByte()
+        gameGuardEnabled = prefs.getBoolean("gameGuard", true)
+    }
+
+    private fun savePrefs() {
+        prefs.edit()
+            .putInt("layoutMode", layoutMode.toInt())
+            .putInt("targetHz", targetHz)
+            .putInt("hdrMode", hdrMode)
+            .putInt("peakNits", peakNits)
+            .putInt("maxFallNits", maxFallNits)
+            .putInt("sdrWhiteNits", sdrWhiteNits)
+            .putInt("audioMode", audioMode.toInt())
+            .putInt("audioFormat", audioFormat.toInt())
+            .putInt("inputMode", inputMode.toInt())
+            .putBoolean("gameGuard", gameGuardEnabled)
+            .apply()
+    }
+
+    // UI Helpers
+    private fun card(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = roundRect(Color.parseColor("#161B22"), 16f, Color.parseColor("#30363D"))
+        setPadding(dp(16), dp(14), dp(16), dp(14))
+    }
+
+    private fun sectionTitle(text: String): TextView = TextView(this).apply {
+        this.text = text
+        textSize = 14f
+        typeface = Typeface.DEFAULT_BOLD
+        setTextColor(Color.WHITE)
+        setPadding(0, 0, 0, dp(10))
+    }
+
+    private fun hRow(topMarginDp: Int = 0): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        if (topMarginDp > 0) setPadding(0, dp(topMarginDp), 0, 0)
+    }
+
+    private fun chipBtn(label: String, onClick: () -> Unit): Button = Button(this).apply {
+        text = label
+        textSize = 12f
+        isAllCaps = false
+        setPadding(dp(8), dp(6), dp(8), dp(6))
+        minHeight = dp(38)
+        setOnClickListener { onClick() }
+    }
+
+    private fun primaryBtn(label: String, onClick: () -> Unit): Button = Button(this).apply {
+        text = label
+        textSize = 14f
+        isAllCaps = false
+        setTextColor(Color.WHITE)
+        background = roundRect(Color.parseColor("#2563EB"), 12f, Color.parseColor("#60A5FA"))
+        minHeight = dp(46)
+        setOnClickListener { onClick() }
+    }
+
+    private fun secondaryBtn(label: String, onClick: () -> Unit): Button = Button(this).apply {
+        text = label
+        textSize = 13f
+        isAllCaps = false
+        setTextColor(Color.parseColor("#E6EDF3"))
+        background = roundRect(Color.parseColor("#21262D"), 12f, Color.parseColor("#30363D"))
+        minHeight = dp(42)
+        setOnClickListener { onClick() }
+    }
+
+    private fun sliderRow(
+        label: String,
+        minVal: Int,
+        maxVal: Int,
+        current: Int,
+        onCommit: (Int) -> Unit,
+    ): Triple<LinearLayout, SeekBar, TextView> {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        val lbl = TextView(this).apply {
+            text = label
+            textSize = 12f
+            setTextColor(Color.parseColor("#C9D1D9"))
+            layoutParams = LinearLayout.LayoutParams(dp(92), LinearLayout.LayoutParams.WRAP_CONTENT)
+        }
+        val valText = TextView(this).apply {
+            text = "$current nit"
+            textSize = 12f
+            gravity = Gravity.END
+            setTextColor(Color.parseColor("#60A5FA"))
+            layoutParams = LinearLayout.LayoutParams(dp(64), LinearLayout.LayoutParams.WRAP_CONTENT)
+        }
+        val seek = SeekBar(this).apply {
+            max = maxVal - minVal
+            progress = (current - minVal).coerceIn(0, max)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    valText.text = "${minVal + p} nit"
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {
+                    onCommit(minVal + (sb?.progress ?: 0))
+                }
+            })
+        }
+        row.addView(lbl)
+        row.addView(seek)
+        row.addView(valText)
+        return Triple(row, seek, valText)
+    }
+
+    private fun roundRect(fill: Int, radiusDp: Float, stroke: Int): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(radiusDp.toInt()).toFloat()
+        setColor(fill)
+        setStroke(dp(1), stroke)
+    }
+
+    private fun chipLp(): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            rightMargin = dp(6)
+        }
+
+    private fun lpMarginBottom(mbDp: Int): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dp(mbDp)
+        }
+
+    private fun matchParent(): FrameLayout.LayoutParams =
+        FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun triggerAutoConnect(forceRestart: Boolean) {
+        if (!surfaceReady) {
+            pendingAutoConnect = true
+            return
+        }
+        pendingAutoConnect = false
+        autoConnectRetriesLeft = 4
+        val c = client ?: return
+        if (forceRestart && c.isRunning()) {
+            c.stop()
+            uiHandler.postDelayed({
+                if (surfaceReady && !isConnected) {
+                    c.start()
+                    connectBtn.text = "断开连接"
+                }
+            }, 150)
+        } else if (!c.isRunning()) {
+            c.start()
+            connectBtn.text = "断开连接"
+        }
+    }
+
+    private fun refreshUpdateButton() {
+        if (!::updateBtn.isInitialized) return
+        val f = File(getExternalFilesDir(null), "update.apk")
+        val installedTime = try {
+            packageManager.getPackageInfo(packageName, 0).lastUpdateTime
+        } catch (_: Exception) {
+            0L
+        }
+        val hasNewer = f.exists() && f.length() > 100_000L && f.lastModified() > installedTime
+        if (hasNewer) {
+            val mb = f.length() / (1024.0 * 1024.0)
+            updateBtn.text = String.format("安装已推送更新 (%.1f MB)", mb)
+            updateBtn.background = roundRect(Color.parseColor("#059669"), 12f, Color.parseColor("#34D399"))
+            updateBtn.setTextColor(Color.WHITE)
+        } else {
+            updateBtn.text = "检查本地更新"
+            updateBtn.background = roundRect(Color.parseColor("#21262D"), 12f, Color.parseColor("#30363D"))
+            updateBtn.setTextColor(Color.parseColor("#E6EDF3"))
+        }
+    }
+
+    private fun installPushedUpdate() {
+        val f = File(getExternalFilesDir(null), "update.apk")
+        if (!f.exists() || f.length() <= 100_000L) {
+            statusBadge.text = "未检测到更新包，请先在电脑端点击「安装/推送 APK」"
+            return
+        }
+        if (!packageManager.canRequestPackageInstalls()) {
+            statusBadge.text = "首次应用内更新请先允许『安装未知应用』，返回后再点一次更新"
+            val permIntent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:$packageName"),
+            )
+            startActivity(permIntent)
+            return
+        }
+        val installIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(ApkUpdateProvider.UPDATE_URI, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        try {
+            startActivity(installIntent)
+        } catch (e: Exception) {
+            statusBadge.text = "调起更新安装器失败: ${e.message ?: e.javaClass.simpleName}"
+        }
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent?.getBooleanExtra("check_update", false) == true) {
+            controlOverlay.visibility = View.VISIBLE
+            floatingPill.visibility = View.GONE
+            refreshUpdateButton()
+            installPushedUpdate()
+        } else if (intent?.getBooleanExtra("auto_connect", false) == true) {
+            triggerAutoConnect(forceRestart = true)
+        }
+    }
+
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        surfaceReady = true
+        applyDisplayWindowSettings()
+        if (pendingAutoConnect) {
+            triggerAutoConnect(forceRestart = false)
+        }
+    }
+
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        surfaceReady = true
+    }
+
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        surfaceReady = false
+        client?.stop()
+        connectBtn.text = "连接电脑"
+    }
+
+    override fun onResume() {
+        super.onResume()
+        enterImmersiveMode()
+        refreshUpdateButton()
+    }
+
+    override fun onDestroy() {
+        client?.stop()
+        super.onDestroy()
+    }
+}

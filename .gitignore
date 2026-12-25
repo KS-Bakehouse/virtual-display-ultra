@@ -1,0 +1,40 @@
+# C++ / CMake build artifacts
+build/
+out/
+cmake-build-*/
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.exe
+*.so
+
+# Android / Gradle build artifacts
+.gradle/
+android/.idea/
+android/.gradle/
+android/**/build/
+android/local.properties
+*.apk
+*.aab
+*.dex
+*.class
+
+# Local runtime config, device profiles & release artifacts
+*.ini
+dist/
+*.zip
+
+# Third-party downloaded binaries
+third_party/
+
+# IDE & OS metadata
+.vs/
+.vscode/
+*.user
+*.suo
+.DS_Store
+Thumbs.db

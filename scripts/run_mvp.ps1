@@ -1,0 +1,79 @@
+﻿# PadDisplay Frontend Launcher (PowerShell 5.1)
+# NOTE: Exit SuperDisplay before running ADB install/connect to avoid ADB v40/v41 daemon conflicts.
+
+param(
+    [switch]$InstallApk,
+    [switch]$CliMode,
+    [int]$Output = -1,
+    [ValidateSet("hevc", "h264")]
+    [string]$Codec = "hevc",
+    [int]$Bitrate = 100,
+    [int]$Fps = 120,
+    [ValidateSet("full", "notch-safe")]
+    [string]$Layout = "full",
+    [switch]$NoAdb
+)
+
+$ErrorActionPreference = "Continue"
+$repoRoot = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot "env.ps1")
+
+$adbExe = "D:\tool\android-sdk\platform-tools\adb.exe"
+$guiExe = Join-Path $repoRoot "pc\build\PadDisplay.exe"
+$cliExe = Join-Path $repoRoot "pc\build\paddisplay_host.exe"
+$apkPath = Join-Path $repoRoot "android\app\build\outputs\apk\debug\app-debug.apk"
+
+if ($InstallApk) {
+    if (-not (Test-Path $adbExe)) {
+        Write-Error "ADB not found: $adbExe"
+        exit 1
+    }
+    if (-not (Test-Path $apkPath)) {
+        Write-Error "Android APK not found: $apkPath"
+        exit 1
+    }
+    Write-Output "Attempting adb install to Xiaomi Pad 7 Ultra..."
+    $installOut = & $adbExe install -r $apkPath 2>&1 | Out-String
+    Write-Output $installOut
+    if ($LASTEXITCODE -eq 0 -and $installOut -match "Success") {
+        Write-Output "APK installed successfully! Launching PadDisplay..."
+        & $adbExe shell am start -n "com.paddisplay.client/.MainActivity"
+    } elseif ($installOut -match "INSTALL_FAILED_USER_RESTRICTED") {
+        Write-Output "------------------------------------------------------------"
+        Write-Output "检测到澎湃 OS 拦截了 USB 直接安装 (INSTALL_FAILED_USER_RESTRICTED)。"
+        Write-Output "正在自动推送更新包至平板 App 内部与 Download 目录..."
+        & $adbExe shell "mkdir -p /sdcard/Android/data/com.paddisplay.client/files" | Out-Null
+        & $adbExe push $apkPath "/sdcard/Android/data/com.paddisplay.client/files/update.apk"
+        & $adbExe push $apkPath "/sdcard/Download/PadDisplay.apk"
+        & $adbExe shell "input keyevent KEYCODE_WAKEUP" | Out-Null
+        & $adbExe shell am start -n "com.paddisplay.client/.MainActivity" --ez check_update true | Out-Null
+        Write-Output ""
+        Write-Output "更新包已推送并唤起平板 App：直接在 PadDisplay 内点击绿色『安装已推送更新』即可！"
+        Write-Output "（如当前平板还是老版本 App，先从「文件管理 -> Download」最后手动装一次 PadDisplay.apk。）"
+        Write-Output "------------------------------------------------------------"
+    } else {
+        Write-Error "APK install failed (exit code $LASTEXITCODE)."
+        exit $LASTEXITCODE
+    }
+}
+
+if (-not $CliMode) {
+    if (-not (Test-Path $guiExe)) {
+        Write-Error "GUI binary not found: $guiExe"
+        exit 1
+    }
+    Write-Output "Launching Windows Frontend: $guiExe"
+    Start-Process -FilePath $guiExe
+    exit 0
+}
+
+if (-not (Test-Path $cliExe)) {
+    Write-Error "CLI binary not found: $cliExe"
+    exit 1
+}
+
+$hostArgs = @("--codec", $Codec, "--bitrate", "$Bitrate", "--fps", "$Fps", "--layout", $Layout)
+if ($Output -ge 0) { $hostArgs += @("--output", "$Output") }
+if ($NoAdb) { $hostArgs += "--no-adb" }
+& $cliExe @hostArgs
+exit $LASTEXITCODE
