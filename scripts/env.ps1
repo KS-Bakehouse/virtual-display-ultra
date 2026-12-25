@@ -1,18 +1,37 @@
-# PadDisplay Local Toolchain Environment (PowerShell 5.1)
-# Explicitly clears proxy variables so all downloads/builds stay on China domestic mirrors.
+# Virtual Display Ultra Local Toolchain Environment (PowerShell 5.1)
+# Auto-detects installed JDK / Android SDK / CMake / Ninja without hardcoded machine paths.
 
-$proxyVars = @("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
-foreach ($v in $proxyVars) {
-    Remove-Item -Path ("Env:{0}" -f $v) -ErrorAction SilentlyContinue
+if (-not $env:JAVA_HOME) {
+    $javaCandidates = @(
+        "C:\Program Files\Eclipse Adoptium\jdk-17*",
+        "C:\Program Files\Java\jdk-17*",
+        "D:\tool\jdk-17"
+    )
+    foreach ($pat in $javaCandidates) {
+        $hit = Get-Item -Path $pat -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($hit) { $env:JAVA_HOME = $hit.FullName; break }
+    }
 }
 
-$env:JAVA_HOME = "D:\tool\jdk-17"
-$env:ANDROID_HOME = "D:\tool\android-sdk"
-$env:ANDROID_SDK_ROOT = "D:\tool\android-sdk"
+if (-not $env:ANDROID_HOME) {
+    $sdkCandidates = @(
+        $env:ANDROID_SDK_ROOT,
+        "$env:LOCALAPPDATA\Android\Sdk",
+        "D:\tool\android-sdk"
+    ) | Where-Object { $_ }
+    foreach ($cand in $sdkCandidates) {
+        if (Test-Path $cand) {
+            $env:ANDROID_HOME = $cand
+            $env:ANDROID_SDK_ROOT = $cand
+            break
+        }
+    }
+}
 
-$prependPaths = @(
-    "D:\tool\jdk-17\bin",
-    "D:\tool\android-sdk\platform-tools",
+$prependPaths = @()
+if ($env:JAVA_HOME) { $prependPaths += (Join-Path $env:JAVA_HOME "bin") }
+if ($env:ANDROID_HOME) { $prependPaths += (Join-Path $env:ANDROID_HOME "platform-tools") }
+$prependPaths += @(
     "D:\tool\vs-buildtools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin",
     "D:\tool\vs-buildtools\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
 )
@@ -25,4 +44,4 @@ foreach ($p in $prependPaths) {
 }
 $env:PATH = $existing
 
-Write-Output "PadDisplay env configured: proxy cleared, JAVA_HOME=$env:JAVA_HOME, ANDROID_SDK_ROOT=$env:ANDROID_SDK_ROOT"
+Write-Output "VirtualDisplayUltra env configured: JAVA_HOME=$env:JAVA_HOME, ANDROID_SDK_ROOT=$env:ANDROID_SDK_ROOT"

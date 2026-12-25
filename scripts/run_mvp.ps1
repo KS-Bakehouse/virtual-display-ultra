@@ -1,5 +1,5 @@
-﻿# PadDisplay Frontend Launcher (PowerShell 5.1)
-# NOTE: Exit SuperDisplay before running ADB install/connect to avoid ADB v40/v41 daemon conflicts.
+﻿# Virtual Display Ultra Frontend Launcher (PowerShell 5.1)
+# NOTE: Exit conflicting ADB-based screen apps before running ADB install/connect.
 
 param(
     [switch]$InstallApk,
@@ -18,14 +18,39 @@ $ErrorActionPreference = "Continue"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot "env.ps1")
 
-$adbExe = "D:\tool\android-sdk\platform-tools\adb.exe"
-$guiExe = Join-Path $repoRoot "pc\build\PadDisplay.exe"
-$cliExe = Join-Path $repoRoot "pc\build\paddisplay_host.exe"
+function Find-AdbExe {
+    param([string]$Root)
+    $candidates = @(
+        (Join-Path $Root "adb.exe"),
+        (Join-Path $Root "platform-tools\adb.exe")
+    )
+    if ($env:ANDROID_HOME) { $candidates += (Join-Path $env:ANDROID_HOME "platform-tools\adb.exe") }
+    if ($env:ANDROID_SDK_ROOT) { $candidates += (Join-Path $env:ANDROID_SDK_ROOT "platform-tools\adb.exe") }
+    $candidates += "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe"
+    foreach ($c in $candidates) {
+        if ($c -and (Test-Path $c)) { return $c }
+    }
+    $cmd = Get-Command adb -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    return $null
+}
+
+$adbExe = Find-AdbExe -Root $repoRoot
+$guiExe = if (Test-Path (Join-Path $repoRoot "pc\build\Release\VirtualDisplayUltra.exe")) {
+    Join-Path $repoRoot "pc\build\Release\VirtualDisplayUltra.exe"
+} else {
+    Join-Path $repoRoot "pc\build\VirtualDisplayUltra.exe"
+}
+$cliExe = if (Test-Path (Join-Path $repoRoot "pc\build\Release\vdu_host.exe")) {
+    Join-Path $repoRoot "pc\build\Release\vdu_host.exe"
+} else {
+    Join-Path $repoRoot "pc\build\vdu_host.exe"
+}
 $apkPath = Join-Path $repoRoot "android\app\build\outputs\apk\debug\app-debug.apk"
 
 if ($InstallApk) {
-    if (-not (Test-Path $adbExe)) {
-        Write-Error "ADB not found: $adbExe"
+    if (-not $adbExe -or -not (Test-Path $adbExe)) {
+        Write-Error "ADB not found. Place adb.exe in repo root, add to PATH, or set ANDROID_HOME."
         exit 1
     }
     if (-not (Test-Path $apkPath)) {

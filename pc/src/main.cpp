@@ -25,20 +25,31 @@ BOOL WINAPI ConsoleCtrlHandler(DWORD) {
     return TRUE;
 }
 
+void PrintLineUtf8(const std::wstring& line) {
+    std::string u8 = WideToUtf8(line);
+    std::fwrite(u8.data(), 1, u8.size(), stdout);
+    std::fputc('\n', stdout);
+    std::fflush(stdout);
+}
+
 void PrintDisplays(const std::vector<DisplayInfo>& displays) {
     std::printf("=== DXGI Display Outputs (%zu) ===\n", displays.size());
     for (size_t i = 0; i < displays.size(); ++i) {
         const auto& d = displays[i];
-        std::printf("[%zu] %ls | %ls | %ux%u at (%d,%d) %s\n",
-            i, d.device_name.c_str(), d.adapter_name.c_str(),
+        std::string dev = WideToUtf8(d.device_name);
+        std::string adp = WideToUtf8(d.adapter_name);
+        std::printf("[%zu] %s | %s | %ux%u at (%d,%d) %s\n",
+            i, dev.c_str(), adp.c_str(),
             d.width, d.height, d.left, d.top,
             d.is_primary ? "[PRIMARY]" : "[SECONDARY]");
     }
+    std::fflush(stdout);
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
+    SetConsoleOutputCP(CP_UTF8);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     timeBeginPeriod(1);
     SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
@@ -83,24 +94,25 @@ int main(int argc, char** argv) {
         DeviceProfile prof;
         std::wstring log;
         if (!ScanConnectedDeviceProfile(prof, log)) {
-            std::printf("[ScanProfile] FAILED: %ls\n", log.c_str());
+            PrintLineUtf8(L"[ScanProfile] FAILED: " + log);
             timeEndPeriod(1);
             return 1;
         }
         SaveDeviceProfile(prof);
-        std::printf("[ScanProfile] %ls\n", log.c_str());
-        std::printf("  Serial=%ls\n  Device=%ls\n  Resolution=%ux%u\n  NotchTop=%upx\n  MaxHz=%u\n  HDR10=%d HLG=%d\n  HEVC=%d AV1=%d\n  UsbLink=%ls (tier=%u)\n  RecommendedBitrate=%u Mbps\n  Locked=%d\n  SavedTo=%ls\n",
-            prof.serial.c_str(),
-            FriendlyDeviceName(prof).c_str(),
+        PrintLineUtf8(L"[ScanProfile] " + log);
+        std::printf("  Serial=%s\n  Device=%s\n  Resolution=%ux%u\n  NotchTop=%upx\n  MaxHz=%u\n  HDR10=%d HLG=%d\n  HEVC=%d AV1=%d\n  UsbLink=%s (tier=%u)\n  RecommendedBitrate=%u Mbps\n  Locked=%d\n  SavedTo=%s\n",
+            WideToUtf8(prof.serial).c_str(),
+            WideToUtf8(FriendlyDeviceName(prof)).c_str(),
             prof.panel_width, prof.panel_height,
             prof.notch_top_px,
             prof.max_refresh_hz,
             prof.supports_hdr10 ? 1 : 0, prof.supports_hlg ? 1 : 0,
             prof.supports_hevc ? 1 : 0, prof.supports_av1 ? 1 : 0,
-            prof.usb_speed_label.c_str(), static_cast<unsigned>(prof.usb_tier),
+            WideToUtf8(prof.usb_speed_label).c_str(), static_cast<unsigned>(prof.usb_tier),
             prof.recommended_bitrate_mbps,
             prof.locked ? 1 : 0,
-            ProfilesIniPath().c_str());
+            WideToUtf8(ProfilesIniPath()).c_str());
+        std::fflush(stdout);
         timeEndPeriod(1);
         return 0;
     }
@@ -112,15 +124,19 @@ int main(int argc, char** argv) {
             return 1;
         }
         size_t chosen = 0;
-        for (size_t i = 0; i < displays.size(); ++i) {
-            if (!displays[i].is_primary) {
-                chosen = i;
-                break;
+        if (settings.output_index >= 0 && static_cast<size_t>(settings.output_index) < displays.size()) {
+            chosen = static_cast<size_t>(settings.output_index);
+        } else {
+            for (size_t i = 0; i < displays.size(); ++i) {
+                if (!displays[i].is_primary) {
+                    chosen = i;
+                    break;
+                }
             }
         }
         const auto& d = displays[chosen];
-        std::printf("[TestHDR] Using [%zu] %ls (%ux%u, is_hdr=%d)\n",
-            chosen, d.device_name.c_str(), d.width, d.height, d.is_hdr ? 1 : 0);
+        std::printf("[TestHDR] Using [%zu] %s (%ux%u, is_hdr=%d)\n",
+            chosen, WideToUtf8(d.device_name).c_str(), d.width, d.height, d.is_hdr ? 1 : 0);
 
         DesktopCapture cap;
         if (!cap.Initialize(d.adapter_idx, d.output_idx)) {
@@ -193,12 +209,12 @@ int main(int argc, char** argv) {
     HostSession session;
     SessionCallbacks cbs;
     cbs.on_log = [](const std::wstring& msg) {
-        std::printf("%ls\n", msg.c_str());
-        std::fflush(stdout);
+        PrintLineUtf8(msg);
     };
     cbs.on_status = [](const std::wstring& state, double fps, double mbps, double enc_ms, bool connected) {
         if (connected) {
-            std::printf("[Stats] %ls | %.1f fps | %.1f Mbps | enc=%.2f ms\n", state.c_str(), fps, mbps, enc_ms);
+            std::printf("[Stats] %s | %.1f fps | %.1f Mbps | enc=%.2f ms\n",
+                WideToUtf8(state).c_str(), fps, mbps, enc_ms);
             std::fflush(stdout);
         }
     };
