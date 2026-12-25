@@ -9,9 +9,19 @@ $distDir = Join-Path $root "dist"
 $stageDir = Join-Path $distDir "VirtualDisplayUltra-$Version"
 $zipPath = Join-Path $distDir "VirtualDisplayUltra-$Version-win64-android.zip"
 
-$guiExe = Join-Path $root "pc\build\VirtualDisplayUltra.exe"
-$cliExe = Join-Path $root "pc\build\vdu_host.exe"
-$apkFile = Join-Path $root "android\app\build\outputs\apk\debug\app-debug.apk"
+$guiExe = if (Test-Path (Join-Path $root "pc\build\Release\VirtualDisplayUltra.exe")) {
+    Join-Path $root "pc\build\Release\VirtualDisplayUltra.exe"
+} else {
+    Join-Path $root "pc\build\VirtualDisplayUltra.exe"
+}
+$cliExe = if (Test-Path (Join-Path $root "pc\build\Release\vdu_host.exe")) {
+    Join-Path $root "pc\build\Release\vdu_host.exe"
+} else {
+    Join-Path $root "pc\build\vdu_host.exe"
+}
+$apkRelease = Join-Path $root "android\app\build\outputs\apk\release\app-release.apk"
+$apkDebug = Join-Path $root "android\app\build\outputs\apk\debug\app-debug.apk"
+$apkFile = if (Test-Path $apkRelease) { $apkRelease } else { $apkDebug }
 
 foreach ($f in @($guiExe, $cliExe, $apkFile)) {
     if (-not (Test-Path $f)) {

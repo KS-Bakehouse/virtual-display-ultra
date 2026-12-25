@@ -12,12 +12,15 @@ cmake-build-*/
 *.exe
 *.so
 
-# Android / Gradle build artifacts
+# Android / Gradle build artifacts & signing secrets
 .gradle/
 android/.idea/
 android/.gradle/
 android/**/build/
 android/local.properties
+android/keystore.properties
+*.jks
+*.keystore
 *.apk
 *.aab
 *.dex

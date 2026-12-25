@@ -89,6 +89,12 @@ gradle assembleDebug
 
 > 推送到 GitHub 分支或 `main` 后，GitHub Actions CI 会自动完成上述双端构建并上传 Artifacts，无需本地重装编译环境。
 
+### 统一 Release 签名（解决多人/CI 更新签名冲突）
+- 项目 CI（[ci.yml](.github/workflows/ci.yml) 与 [release.yml](.github/workflows/release.yml)）已接入统一的正式签名密钥（通过仓库 Secrets `ANDROID_KEYSTORE_BASE64` 等注入，密钥绝不入库）。
+- 推送 `v*` tag（如 `v0.5.1`）即可自动编译双端、签名并发布包含 ZIP 包的 GitHub Release。
+- 从旧版随机 `debug.keystore` 升级到统一签名正式包时，**只需卸载旧 App 一次**；此后所有官方 CI 与 Release 版本均可在 App 内直接覆盖更新。
+- 本地维护者可将密钥信息写入 `android/keystore.properties`（已被 `.gitignore` 忽略）以便本地 `gradle assembleRelease` 与 CI 保持同一签名；外部 Fork PR 无 Secrets 时会自动回退到 Debug 签名以保证编译通过。
+
 ## License
 
 [MIT](LICENSE)

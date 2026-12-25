@@ -265,11 +265,15 @@ std::wstring DefaultApkPath() {
         return beside_debug;
     }
 
-    // 2. Fallback to developer repo build output path
+    // 2. Fallback to developer repo build output path (prefer signed Release APK)
     std::wstring path = exe;
     for (int i = 0; i < 3; ++i) {
         auto s = path.find_last_of(L"\\/");
         if (s != std::wstring::npos) path = path.substr(0, s);
+    }
+    std::wstring release_apk = path + L"\\android\\app\\build\\outputs\\apk\\release\\app-release.apk";
+    if (GetFileAttributesW(release_apk.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return release_apk;
     }
     return path + L"\\android\\app\\build\\outputs\\apk\\debug\\app-debug.apk";
 }

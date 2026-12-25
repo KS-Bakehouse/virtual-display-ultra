@@ -46,7 +46,9 @@ $cliExe = if (Test-Path (Join-Path $repoRoot "pc\build\Release\vdu_host.exe")) {
 } else {
     Join-Path $repoRoot "pc\build\vdu_host.exe"
 }
-$apkPath = Join-Path $repoRoot "android\app\build\outputs\apk\debug\app-debug.apk"
+$apkRelease = Join-Path $repoRoot "android\app\build\outputs\apk\release\app-release.apk"
+$apkDebug = Join-Path $repoRoot "android\app\build\outputs\apk\debug\app-debug.apk"
+$apkPath = if (Test-Path $apkRelease) { $apkRelease } else { $apkDebug }
 
 if ($InstallApk) {
     if (-not $adbExe -or -not (Test-Path $adbExe)) {
