@@ -46,6 +46,7 @@ class StreamClient(
     @Volatile private var decoder: MediaCodec? = null
     private val decoderLock = Any()
     private val sendLock = Any()
+    @Volatile private var lastAutoIdrMs = 0L
 
     @Volatile private var activeCodec = -1
     @Volatile private var activeWidth = 0
@@ -78,6 +79,14 @@ class StreamClient(
     }
 
     fun requestIdr() = sendToggle(Protocol.TOGGLE_REQUEST_IDR, 1)
+
+    private fun requestIdrThrottled() {
+        val now = System.currentTimeMillis()
+        if (now - lastAutoIdrMs >= 500L) {
+            lastAutoIdrMs = now
+            requestIdr()
+        }
+    }
 
     fun sendToggleLayout(layoutMode: Byte) = sendToggle(Protocol.TOGGLE_DISPLAY_LAYOUT, layoutMode)
 
@@ -424,10 +433,10 @@ class StreamClient(
                                 mc.queueInputBuffer(inIdx, 0, bs.size, System.nanoTime() / 1000L, codecFlags)
                             } else {
                                 mc.queueInputBuffer(inIdx, 0, 0, 0, 0)
-                                requestIdr()
+                                requestIdrThrottled()
                             }
                         } else {
-                            requestIdr()
+                            requestIdrThrottled()
                         }
                     } catch (_: Exception) {
                     }
