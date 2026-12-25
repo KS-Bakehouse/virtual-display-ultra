@@ -26,7 +26,7 @@ $srcDir = Join-Path $repoRoot "third_party\vdd\driver_only\VirtualDisplayDriver"
 $dstDir = "C:\VirtualDisplayDriver"
 
 if (-not (Test-Path (Join-Path $srcDir "MttVDD.inf"))) {
-    Write-Error "Verified v25.7.23 driver files not found at $srcDir"
+    Write-Error "Signed MttVDD driver files not found at $srcDir. Please download VirtualDisplayDriver-x64.Driver.Only.zip from https://github.com/VirtualDrivers/Virtual-Display-Driver/releases and extract MttVDD.* there (or use the official installer to create Root\MttVDD first)."
     exit 1
 }
 
@@ -104,5 +104,5 @@ Start-Sleep -Milliseconds 2500
 & DisplaySwitch.exe /extend
 Start-Sleep -Milliseconds 1500
 Write-Output "=== POST-INSTALL CHECK ==="
-Get-PnpDevice -Class Display | Where-Object { $_.FriendlyName -match "Virtual Display|AMD Radeon" } | Select-Object Status, Problem, FriendlyName, InstanceId | Format-Table -AutoSize
-Write-Output "Done! You can also run paddisplay_host.exe --list to confirm Monitor #2."
+Get-PnpDevice -Class Display | Select-Object Status, Problem, FriendlyName, InstanceId | Format-Table -AutoSize
+Write-Output "Done! You can also run vdu_host.exe --list to confirm the virtual monitor."

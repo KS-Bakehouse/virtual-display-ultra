@@ -18,17 +18,18 @@ std::wstring FindVddScriptPath() {
     wchar_t exe[MAX_PATH]{};
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
     std::wstring path = exe;
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
         auto slash = path.find_last_of(L"\\/");
-        if (slash != std::wstring::npos) {
-            path = path.substr(0, slash);
+        if (slash == std::wstring::npos) {
+            break;
+        }
+        path = path.substr(0, slash);
+        std::wstring candidate = path + L"\\scripts\\vdd_control.ps1";
+        if (GetFileAttributesW(candidate.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            return candidate;
         }
     }
-    std::wstring candidate = path + L"\\scripts\\vdd_control.ps1";
-    if (GetFileAttributesW(candidate.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        return candidate;
-    }
-    return L"d:\\1\\antigravity\\Display\\scripts\\vdd_control.ps1";
+    return L"";
 }
 
 bool RunElevatedPowerShell(const std::wstring& args, DWORD& out_exit_code) {

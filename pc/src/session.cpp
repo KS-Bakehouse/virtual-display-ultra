@@ -98,14 +98,46 @@ std::string WideToUtf8(const std::wstring& wide) {
 }
 
 std::wstring FindAdbPath() {
-    const wchar_t* preferred = L"D:\\tool\\android-sdk\\platform-tools\\adb.exe";
-    if (GetFileAttributesW(preferred) != INVALID_FILE_ATTRIBUTES) {
-        return preferred;
+    wchar_t exe[MAX_PATH]{};
+    if (GetModuleFileNameW(nullptr, exe, MAX_PATH) > 0) {
+        std::wstring dir = exe;
+        auto slash = dir.find_last_of(L"\\/");
+        if (slash != std::wstring::npos) {
+            dir = dir.substr(0, slash + 1);
+            const std::wstring local_candidates[] = {
+                dir + L"adb.exe",
+                dir + L"platform-tools\\adb.exe",
+                dir + L"tools\\platform-tools\\adb.exe",
+            };
+            for (const auto& c : local_candidates) {
+                if (GetFileAttributesW(c.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    return c;
+                }
+            }
+        }
     }
     wchar_t buf[MAX_PATH]{};
     DWORD n = SearchPathW(nullptr, L"adb.exe", nullptr, MAX_PATH, buf, nullptr);
     if (n > 0 && n < MAX_PATH) {
         return buf;
+    }
+    const wchar_t* env_vars[] = { L"ANDROID_HOME", L"ANDROID_SDK_ROOT" };
+    for (const wchar_t* ev : env_vars) {
+        wchar_t sdk[MAX_PATH]{};
+        DWORD len = GetEnvironmentVariableW(ev, sdk, MAX_PATH);
+        if (len > 0 && len < MAX_PATH) {
+            std::wstring c = std::wstring(sdk) + L"\\platform-tools\\adb.exe";
+            if (GetFileAttributesW(c.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                return c;
+            }
+        }
+    }
+    wchar_t local_app[MAX_PATH]{};
+    if (GetEnvironmentVariableW(L"LOCALAPPDATA", local_app, MAX_PATH) > 0) {
+        std::wstring c = std::wstring(local_app) + L"\\Android\\Sdk\\platform-tools\\adb.exe";
+        if (GetFileAttributesW(c.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            return c;
+        }
     }
     return L"";
 }
@@ -253,7 +285,7 @@ bool LaunchTabletClientAutoConnect(std::wstring& out_log) {
 bool InstallOrPushApk(const std::wstring& apk_path, std::wstring& out_message) {
     std::wstring adb = FindAdbPath();
     if (adb.empty()) {
-        out_message = L"未找到 adb.exe，请检查 D:\\tool\\android-sdk\\platform-tools。";
+        out_message = L"未找到 adb.exe。请将 adb.exe 放到程序同目录、加入系统 PATH，或设置 ANDROID_HOME 环境变量。";
         return false;
     }
     if (GetFileAttributesW(apk_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
