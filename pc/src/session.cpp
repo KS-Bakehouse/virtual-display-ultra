@@ -221,6 +221,8 @@ TabletUsbState ProbeTabletUsbState(std::wstring& out_desc) {
         if (line.find(L" device ") != std::wstring::npos || line.find(L"\tdevice") != std::wstring::npos) {
             if (line.find(L"25032RP42C") != std::wstring::npos) {
                 out_desc = L"已连接：小米平板 7 Ultra (25032RP42C)";
+            } else if (line.find(L"25091RP04C") != std::wstring::npos) {
+                out_desc = L"已连接：Xiaomi Pad 8 Pro (25091RP04C)";
             } else {
                 out_desc = L"已连接：" + line;
             }
@@ -275,7 +277,7 @@ bool LaunchTabletClientAutoConnect(std::wstring& out_log) {
     std::wstring out = RunProcessCapture(
         FormatW(L"\"%s\" shell am start -n com.paddisplay.client/.MainActivity --ez auto_connect true", adb.c_str()), ec);
     if (ec == 0) {
-        out_log = L"已自动唤醒平板并拉起 PadDisplay，正在直连...";
+        out_log = L"已自动唤醒平板并拉起 Virtual Display Ultra，正在直连...";
         return true;
     }
     out_log = L"自动拉起平板端失败（请确认已安装最新 APK）：" + out;
@@ -308,7 +310,7 @@ bool InstallOrPushApk(const std::wstring& apk_path, std::wstring& out_message) {
         RunProcessCapture(
             FormatW(L"\"%s\" push \"%s\" /sdcard/Android/data/com.paddisplay.client/files/update.apk", adb.c_str(), apk_path.c_str()), ec_app_push);
         std::wstring push_out = RunProcessCapture(
-            FormatW(L"\"%s\" push \"%s\" /sdcard/Download/PadDisplay.apk", adb.c_str(), apk_path.c_str()), ec_dl_push);
+            FormatW(L"\"%s\" push \"%s\" /sdcard/Download/VirtualDisplayUltra.apk", adb.c_str(), apk_path.c_str()), ec_dl_push);
         if (ec_app_push == 0 || ec_dl_push == 0) {
             RunProcessCapture(FormatW(L"\"%s\" shell input keyevent KEYCODE_WAKEUP", adb.c_str()), ec_wake);
             RunProcessCapture(
@@ -317,8 +319,8 @@ bool InstallOrPushApk(const std::wstring& apk_path, std::wstring& out_message) {
                 L"澎湃 OS 拦截了静默 USB 安装（INSTALL_FAILED_USER_RESTRICTED）。\n\n"
                 L"已自动将更新包直接推送到平板 App 内部：\n"
                 L"  /sdcard/Android/data/com.paddisplay.client/files/update.apk\n"
-                L"（同时备份到 /sdcard/Download/PadDisplay.apk）\n\n"
-                L"请直接在平板的 PadDisplay 界面点击绿色「安装已推送更新」按钮即可更新！\n"
+                L"（同时备份到 /sdcard/Download/VirtualDisplayUltra.apk）\n\n"
+                L"请直接在平板的 Virtual Display Ultra 界面点击绿色「安装已推送更新」按钮即可更新！\n"
                 L"（若当前平板还是老版本 App，先从「文件管理 -> Download」最后手动装一次，以后就全部在 App 内一键更新了。）";
             return true;
         }
@@ -485,10 +487,19 @@ void HostSession::WorkerMain(HostSettings settings) {
     int chosen = settings.output_index;
     if (chosen < 0 || chosen >= static_cast<int>(displays.size())) {
         chosen = -1;
+        // Prefer virtual displays (MttVDD / Virtual Display Driver) over physical secondary monitors.
         for (size_t i = 0; i < displays.size(); ++i) {
-            if (!displays[i].is_primary) {
+            if (displays[i].is_virtual) {
                 chosen = static_cast<int>(i);
                 break;
+            }
+        }
+        if (chosen < 0) {
+            for (size_t i = 0; i < displays.size(); ++i) {
+                if (!displays[i].is_primary) {
+                    chosen = static_cast<int>(i);
+                    break;
+                }
             }
         }
         if (chosen < 0) {
@@ -769,7 +780,9 @@ void HostSession::WorkerMain(HostSettings settings) {
                     encoder.ActiveHdrMode(),
                     static_cast<float>(snap.hdr.max_luminance_nits),
                     static_cast<float>(snap.hdr.sdr_white_nits),
-                    &capture.Cursor())) {
+                    &capture.Cursor(),
+                    capture.SourceRotation(),
+                    true)) {
                 uint32_t ts = NowUs32();
                 if (encoder.EncodeFrame(converter.OutputTexture(), ts, encoded)) {
                     auto enc_us = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(

@@ -24,6 +24,8 @@ struct DisplayInfo {
     uint32_t height = 0;
     bool is_primary = false;
     bool is_hdr = false;
+    bool is_virtual = false;
+    uint32_t rotation = 0; // 0=0, 1=90, 2=180, 3=270 (clockwise)
 };
 
 enum class CursorType : uint32_t {
@@ -66,6 +68,7 @@ public:
     uint32_t SourceWidth() const { return src_width_; }
     uint32_t SourceHeight() const { return src_height_; }
     bool SourceIsHdr() const { return src_is_hdr_; }
+    uint32_t SourceRotation() const { return src_rotation_; }
     const CursorState& Cursor() const { return cursor_; }
 
 private:
@@ -80,6 +83,7 @@ private:
     uint32_t src_width_ = 0;
     uint32_t src_height_ = 0;
     bool src_is_hdr_ = false;
+    uint32_t src_rotation_ = 0;
     bool dxgi_cursor_logged_ = false;
 
     Microsoft::WRL::ComPtr<ID3D11Device> device_;

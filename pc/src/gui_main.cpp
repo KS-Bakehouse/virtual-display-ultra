@@ -717,7 +717,7 @@ void StartSession(bool is_auto) {
         g.settings.allow_primary_fallback = !g.auto_manage_vdd;
         if (g.session.Start(g.settings)) {
             SetWindowTextW(g.btn_start_stop, L"停止服务");
-            UpdateTrayTooltip(L"PadDisplay — 正在连接平板...");
+            UpdateTrayTooltip(L"Virtual Display Ultra — 正在连接平板...");
         }
     }
 }
@@ -730,7 +730,7 @@ void StopSession(bool manual_stop) {
         g.session.Stop();
     }
     SetWindowTextW(g.btn_start_stop, L"启动副屏服务");
-    UpdateTrayTooltip(L"PadDisplay — 等待 USB 接入");
+    UpdateTrayTooltip(L"Virtual Display Ultra — 等待 USB 接入");
     if (manual_stop && g.auto_manage_vdd && g.vdd_enabled_by_us) {
         g.vdd_enabled_by_us = false;
         AppendLog(L"正在自动关闭 2 号虚拟副屏（恢复单屏）...");
@@ -753,7 +753,7 @@ void ApplyAutoStartToggle(bool enable) {
     } else {
         g.auto_start = IsAutoStartEnabled();
         AppendLog(L"[启动] " + err);
-        MessageBoxW(g.hwnd, err.c_str(), L"PadDisplay 开机自启动", MB_ICONWARNING);
+        MessageBoxW(g.hwnd, err.c_str(), L"Virtual Display Ultra 开机自启动", MB_ICONWARNING);
     }
     SyncUiFromSettings();
     SaveSettings();
@@ -782,7 +782,7 @@ void ShowTrayMenu(HWND hwnd) {
     AppendMenuW(menu, MF_STRING | (g.auto_start ? MF_CHECKED : 0), ID_TRAY_AUTO_START, L"开机自启动（最小化到托盘）");
     AppendMenuW(menu, MF_STRING | (g.auto_start_on_usb ? MF_CHECKED : 0), ID_TRAY_AUTO_USB, L"插上 USB 自动开启副屏");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"彻底退出 PadDisplay");
+    AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"彻底退出 Virtual Display Ultra");
 
     POINT pt{};
     GetCursorPos(&pt);
@@ -1000,13 +1000,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
         case ID_BTN_INSTALL_APK: {
             EnableWindow(g.btn_install_apk, FALSE);
-            AppendLog(L"正在尝试安装 APK 到小米平板 7 Ultra...");
+            AppendLog(L"正在尝试安装/推送 APK 到已连接的 Android 平板...");
             std::thread([]() {
                 std::wstring result;
                 bool ok = InstallOrPushApk(DefaultApkPath(), result);
                 auto* logMsg = new std::wstring(ok ? L"APK 操作完成。" : L"APK 操作失败。");
                 PostMessageW(g.hwnd, WM_APP_LOG, 0, reinterpret_cast<LPARAM>(logMsg));
-                MessageBoxW(g.hwnd, result.c_str(), ok ? L"PadDisplay 安装提示" : L"PadDisplay 安装失败",
+                MessageBoxW(g.hwnd, result.c_str(), ok ? L"Virtual Display Ultra 安装提示" : L"Virtual Display Ultra 安装失败",
                     ok ? MB_ICONINFORMATION : MB_ICONWARNING);
                 EnableWindow(g.btn_install_apk, TRUE);
             }).detach();
@@ -1258,7 +1258,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (!g.tray_balloon_shown) {
                 g.tray_balloon_shown = true;
                 ShowTrayBalloon(
-                    L"PadDisplay 已最小化到托盘",
+                    L"Virtual Display Ultra 已最小化到托盘",
                     L"插上平板 USB 将自动开启副屏。右键托盘图标可彻底退出。");
             }
             return 0;

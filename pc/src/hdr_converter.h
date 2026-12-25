@@ -33,7 +33,9 @@ public:
         proto::HdrMode out_mode,
         float max_lum_nits,
         float sdr_white_nits,
-        const CursorState* cursor = nullptr);
+        const CursorState* cursor = nullptr,
+        uint32_t rotation = 0,
+        bool preserve_aspect = true);
 
     ID3D11Texture2D* OutputTexture() const { return out_tex_.Get(); }
     bool IsP010() const { return output_p010_; }

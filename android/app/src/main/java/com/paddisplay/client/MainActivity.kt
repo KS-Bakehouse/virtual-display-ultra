@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -68,6 +69,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private lateinit var layoutBtns: List<Button>
     private lateinit var hzBtns: List<Button>
+    private var hzValues: List<Int> = listOf(120, 90, 60)
     private lateinit var hdrBtns: List<Button>
     private lateinit var audioBtns: List<Button>
     private lateinit var audioFmtBtns: List<Button>
@@ -226,7 +228,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
         val subtitle = TextView(this).apply {
             val bounds = windowManager.currentWindowMetrics.bounds
-            val dispHz = display?.let { StreamClient.roundHz(StreamClient.pickRefreshMode(it, 120)?.refreshRate ?: 120f) } ?: 120
+            val dispHz = display?.let { StreamClient.pickMaxRefreshHz(it) } ?: 120
             text = "${Build.MODEL}  •  ${bounds.width()}×${bounds.height()} @ ${dispHz}Hz  •  USB"
             textSize = 12f
             setTextColor(Color.parseColor("#8B949E"))
@@ -234,7 +236,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
 
         statusBadge = TextView(this).apply {
-            text = "待连接（请确保电脑端已启动 PadDisplay.exe）"
+            text = "待连接（请确保电脑端已启动 VirtualDisplayUltra.exe）"
             textSize = 13f
             setTextColor(Color.parseColor("#CBD5E1"))
             background = roundRect(Color.parseColor("#0D1117"), 10f, Color.parseColor("#30363D"))
@@ -293,9 +295,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         // Section 1: Display & Refresh
         val secDisplay = card()
         secDisplay.addView(sectionTitle("1. 屏幕布局与刷新率"))
+        val bounds = windowManager.currentWindowMetrics.bounds
+        val panelW = maxOf(bounds.width(), bounds.height())
+        val panelH = minOf(bounds.width(), bounds.height())
+        val cutoutTop = windowManager.currentWindowMetrics.windowInsets.displayCutout?.safeInsetTop ?: safeInsetTopPx
+        val notchLabel = if (cutoutTop > 0) "避刘海 (${panelW}×${panelH - cutoutTop})" else "避刘海 (无刘海)"
         val layoutRow = hRow()
-        val btnFull = chipBtn("满屏 (3200×2136)") { setLayoutMode(Protocol.LAYOUT_FULL_BLEED) }
-        val btnNotch = chipBtn("避刘海 (3200×2092)") { setLayoutMode(Protocol.LAYOUT_NOTCH_SAFE) }
+        val btnFull = chipBtn("满屏 (${panelW}×${panelH})") { setLayoutMode(Protocol.LAYOUT_FULL_BLEED) }
+        val btnNotch = chipBtn(notchLabel) { setLayoutMode(Protocol.LAYOUT_NOTCH_SAFE) }
         val btnPort = chipBtn("竖屏") { setLayoutMode(Protocol.LAYOUT_PORTRAIT) }
         layoutBtns = listOf(btnFull, btnNotch, btnPort)
         layoutRow.addView(btnFull, chipLp())
@@ -303,14 +310,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         layoutRow.addView(btnPort, chipLp())
         secDisplay.addView(layoutRow)
 
+        val maxPanelHz = display?.let { StreamClient.pickMaxRefreshHz(it) } ?: 120
+        hzValues = if (maxPanelHz >= 140) listOf(144, 120, 90, 60) else listOf(120, 90, 60)
         val hzRow = hRow(topMarginDp = 8)
-        val btn120 = chipBtn("120 Hz") { setRefreshRate(120) }
-        val btn90 = chipBtn("90 Hz") { setRefreshRate(90) }
-        val btn60 = chipBtn("60 Hz") { setRefreshRate(60) }
-        hzBtns = listOf(btn120, btn90, btn60)
-        hzRow.addView(btn120, chipLp())
-        hzRow.addView(btn90, chipLp())
-        hzRow.addView(btn60, chipLp())
+        hzBtns = hzValues.map { hz ->
+            chipBtn("$hz Hz") { setRefreshRate(hz) }.also { hzRow.addView(it, chipLp()) }
+        }
         secDisplay.addView(hzRow)
         rightCol.addView(secDisplay, lpMarginBottom(12))
 
@@ -327,9 +332,17 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         secHdr.addView(hdrRow)
 
         val presetRow = hRow(topMarginDp = 8)
-        presetRow.addView(chipBtn("护眼 500 nit") { applyLumPreset(500, 400) }, chipLp())
-        presetRow.addView(chipBtn("均衡 1000 nit") { applyLumPreset(1000, 650) }, chipLp())
-        presetRow.addView(chipBtn("极限 1600 nit") { applyLumPreset(1600, 900) }, chipLp())
+        listOf(
+            "护眼 500 nit" to (500 to 400),
+            "均衡 1000 nit" to (1000 to 650),
+            "极限 1600 nit" to (1600 to 900),
+        ).forEach { (label, pair) ->
+            val b = chipBtn(label) { applyLumPreset(pair.first, pair.second) }.apply {
+                background = roundRect(Color.parseColor("#21262D"), 10f, Color.parseColor("#30363D"))
+                setTextColor(Color.parseColor("#E6EDF3"))
+            }
+            presetRow.addView(b, chipLp())
+        }
         secHdr.addView(presetRow)
 
         val (peakRow, ps, pv) = sliderRow("峰值激发亮度", 300, 1600, peakNits) { v ->
@@ -394,6 +407,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             text = "反作弊游戏保护模式（全屏游戏自动暂停输入）"
             setTextColor(Color.parseColor("#E6EDF3"))
             textSize = 12f
+            showText = false
+            thumbTintList = ColorStateList(
+                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                intArrayOf(Color.parseColor("#60A5FA"), Color.parseColor("#94A3B8")),
+            )
+            trackTintList = ColorStateList(
+                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                intArrayOf(Color.parseColor("#1D4ED8"), Color.parseColor("#334155")),
+            )
             isChecked = gameGuardEnabled
             setPadding(0, dp(10), 0, 0)
             setOnCheckedChangeListener { _, checked ->
@@ -508,7 +530,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private fun syncAllButtons() {
         highlight(layoutBtns, layoutMode.toInt())
-        highlight(hzBtns, when (targetHz) { 90 -> 1; 60 -> 2; else -> 0 })
+        val hzIdx = hzValues.indexOf(targetHz).let { if (it >= 0) it else hzValues.indexOf(120).coerceAtLeast(0) }
+        highlight(hzBtns, hzIdx)
         highlight(hdrBtns, hdrMode)
         highlight(audioBtns, audioMode.toInt())
         highlight(audioFmtBtns, audioFormat.toInt())
@@ -579,7 +602,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val metrics = resources.displayMetrics
         val disp = display
         val maxHz = if (disp != null) {
-            StreamClient.roundHz(StreamClient.pickRefreshMode(disp, 120)?.refreshRate ?: 120f)
+            StreamClient.pickMaxRefreshHz(disp)
         } else 120
         val hdrMask = if (disp != null) StreamClient.buildHdrMask(disp) else 0
         val cutout = windowManager.currentWindowMetrics.windowInsets.displayCutout

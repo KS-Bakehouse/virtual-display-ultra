@@ -183,7 +183,7 @@ class StreamClient(
             Protocol.CODEC_AV1_8BIT, Protocol.CODEC_AV1_10BIT -> "video/av01"
             else -> "video/hevc"
         }
-        val mc = MediaCodec.createDecoderByType(mime)
+        val mc = createPreferredDecoder(mime)
         val format = MediaFormat.createVideoFormat(mime, width, height).apply {
             setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             setInteger(MediaFormat.KEY_PRIORITY, 0)
@@ -424,7 +424,10 @@ class StreamClient(
                                 mc.queueInputBuffer(inIdx, 0, bs.size, System.nanoTime() / 1000L, codecFlags)
                             } else {
                                 mc.queueInputBuffer(inIdx, 0, 0, 0, 0)
+                                requestIdr()
                             }
+                        } else {
+                            requestIdr()
                         }
                     } catch (_: Exception) {
                     }
@@ -451,7 +454,13 @@ class StreamClient(
             ctrlRecvThread.interrupt()
         } catch (e: Exception) {
             if (running.get()) {
-                onStatus("连接中断: ${e.message ?: e.javaClass.simpleName}", false)
+                val friendly = when (e) {
+                    is java.io.EOFException -> "电脑端已断开连接"
+                    is java.net.ConnectException -> "未能连接到电脑端（请确认 PC 端已启动且 ADB 转发就绪）"
+                    is java.net.SocketTimeoutException -> "连接超时（请检查 USB 数据线连接）"
+                    else -> e.message ?: e.javaClass.simpleName
+                }
+                onStatus("连接中断: $friendly", false)
             }
         } finally {
             running.set(false)
@@ -507,6 +516,29 @@ class StreamClient(
                 }
             }
             return mask
+        }
+
+        fun createPreferredDecoder(mime: String): MediaCodec {
+            try {
+                val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+                val lowLatency = list.codecInfos.firstOrNull { info ->
+                    !info.isEncoder &&
+                        !info.name.startsWith("c2.android.", ignoreCase = true) &&
+                        !info.name.startsWith("OMX.google.", ignoreCase = true) &&
+                        info.name.contains("low_latency", ignoreCase = true) &&
+                        info.supportedTypes.any { it.equals(mime, ignoreCase = true) }
+                }
+                if (lowLatency != null) {
+                    return MediaCodec.createByCodecName(lowLatency.name)
+                }
+            } catch (_: Exception) {
+            }
+            return MediaCodec.createDecoderByType(mime)
+        }
+
+        fun pickMaxRefreshHz(display: Display): Int {
+            val maxRate = display.supportedModes.maxOfOrNull { it.refreshRate } ?: 120f
+            return roundHz(maxRate)
         }
 
         fun pickRefreshMode(display: Display, targetHz: Int): Display.Mode? {

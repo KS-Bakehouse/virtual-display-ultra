@@ -24,8 +24,8 @@ struct alignas(16) ConvertParams {
     uint32_t cursor_w;
     uint32_t cursor_h;
     uint32_t cursor_type; // 0=None, 1=Color, 2=MaskedColor, 3=Monochrome
-    uint32_t pad0;
-    uint32_t pad1;
+    uint32_t rotation;    // 0=0, 1=90, 2=180, 3=270 (clockwise)
+    uint32_t preserve_aspect; // 0=stretch, 1=letterbox/pillarbox
     uint32_t pad2;
 };
 
@@ -44,8 +44,8 @@ cbuffer Params : register(b0) {
     uint cursor_w;
     uint cursor_h;
     uint cursor_type;
-    uint pad0;
-    uint pad1;
+    uint rotation;
+    uint preserve_aspect;
     uint pad2;
 };
 
@@ -163,11 +163,11 @@ float3 EncodeYCbCr(float3 rgb_raw) {
     );
 }
 
-float3 CompositeCursor(float3 rgb, float2 uv) {
+float3 CompositeCursor(float3 rgb, float2 logical_uv, float logical_w, float logical_h) {
     if (cursor_type == 0 || cursor_w == 0 || cursor_h == 0) {
         return rgb;
     }
-    int2 src_px = int2(floor(uv * float2(src_w, src_h)));
+    int2 src_px = int2(floor(logical_uv * float2(logical_w, logical_h)));
     int2 rel = src_px - int2(cursor_x, cursor_y);
     if (rel.x < 0 || rel.y < 0 || rel.x >= int(cursor_w) || rel.y >= int(cursor_h)) {
         return rgb;
@@ -232,12 +232,45 @@ float3 CompositeCursor(float3 rgb, float2 uv) {
     return rgb;
 }
 
+float3 SampleDesktop(float2 out_uv) {
+    bool swapped = (rotation == 1 || rotation == 3);
+    float logical_w = swapped ? float(src_h) : float(src_w);
+    float logical_h = swapped ? float(src_w) : float(src_h);
+
+    float2 logical_uv = out_uv;
+    if (preserve_aspect != 0 && logical_h > 0.0 && dst_h > 0) {
+        float src_aspect = logical_w / logical_h;
+        float dst_aspect = float(dst_w) / float(dst_h);
+        if (src_aspect > dst_aspect) {
+            float scale_y = dst_aspect / src_aspect;
+            logical_uv.y = (out_uv.y - 0.5) / scale_y + 0.5;
+        } else {
+            float scale_x = src_aspect / dst_aspect;
+            logical_uv.x = (out_uv.x - 0.5) / scale_x + 0.5;
+        }
+        if (logical_uv.x < 0.0 || logical_uv.x > 1.0 || logical_uv.y < 0.0 || logical_uv.y > 1.0) {
+            return float3(0.0, 0.0, 0.0);
+        }
+    }
+
+    float2 tex_uv = logical_uv;
+    if (rotation == 1) {
+        tex_uv = float2(1.0 - logical_uv.y, logical_uv.x);
+    } else if (rotation == 2) {
+        tex_uv = float2(1.0 - logical_uv.x, 1.0 - logical_uv.y);
+    } else if (rotation == 3) {
+        tex_uv = float2(logical_uv.y, 1.0 - logical_uv.x);
+    }
+
+    float3 rgb = SrcTex.SampleLevel(LinearSamp, tex_uv, 0).rgb;
+    return CompositeCursor(rgb, logical_uv, logical_w, logical_h);
+}
+
 [numthreads(8, 8, 1)]
 void CS_Luma(uint3 dtid : SV_DispatchThreadID) {
     if (dtid.x >= dst_w || dtid.y >= dst_h) return;
     float2 uv = (float2(dtid.xy) + 0.5) / float2(dst_w, dst_h);
-    float3 rgb = SrcTex.SampleLevel(LinearSamp, uv, 0).rgb;
-    rgb = CompositeCursor(rgb, uv);
+    float3 rgb = SampleDesktop(uv);
     float3 yuv = EncodeYCbCr(rgb);
     OutY[dtid.xy] = yuv.x;
 }
@@ -248,8 +281,7 @@ void CS_Chroma(uint3 dtid : SV_DispatchThreadID) {
     uint ch = dst_h / 2;
     if (dtid.x >= cw || dtid.y >= ch) return;
     float2 uv = (float2(dtid.xy) * 2.0 + 1.0) / float2(dst_w, dst_h);
-    float3 rgb = SrcTex.SampleLevel(LinearSamp, uv, 0).rgb;
-    rgb = CompositeCursor(rgb, uv);
+    float3 rgb = SampleDesktop(uv);
     float3 yuv = EncodeYCbCr(rgb);
     OutUV[dtid.xy] = yuv.yz;
 }
@@ -446,7 +478,9 @@ bool HdrConverter::Convert(
     proto::HdrMode out_mode,
     float max_lum_nits,
     float sdr_white_nits,
-    const CursorState* cursor) {
+    const CursorState* cursor,
+    uint32_t rotation,
+    bool preserve_aspect) {
     if (!src_tex || !context_ || !out_tex_) {
         return false;
     }
@@ -493,8 +527,8 @@ bool HdrConverter::Convert(
     p->cursor_w = draw_cursor ? cursor->width : 0u;
     p->cursor_h = draw_cursor ? cursor->height : 0u;
     p->cursor_type = draw_cursor ? static_cast<uint32_t>(cursor->type) : 0u;
-    p->pad0 = 0u;
-    p->pad1 = 0u;
+    p->rotation = rotation & 3u;
+    p->preserve_aspect = preserve_aspect ? 1u : 0u;
     p->pad2 = 0u;
     context_->Unmap(params_cb_.Get(), 0);
 
