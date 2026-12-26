@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <commctrl.h>
 #include <dbt.h>
+#include <dwmapi.h>
 #include <mmsystem.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -37,6 +38,7 @@ constexpr UINT WM_APP_SHOW_WINDOW = WM_APP + 7;
 constexpr UINT WM_APP_PROFILE_SCANNED = WM_APP + 8;
 
 constexpr UINT kTrayIconId = 1;
+constexpr int kHotkeyRecallWindows = 1;
 constexpr GUID kUsbDeviceInterfaceGuid = {
     0xA5DCBF10, 0x6530, 0x11D2, { 0x90, 0x1F, 0x00, 0xC0, 0x4F, 0xB9, 0x51, 0xED }
 };
@@ -91,6 +93,7 @@ enum ControlId : int {
     ID_TRAY_AUTO_USB,
     ID_TRAY_AUTO_VDD,
     ID_TRAY_START_MENU,
+    ID_TRAY_RECALL_WINDOWS,
     ID_TRAY_EXIT,
 };
 
@@ -158,6 +161,7 @@ struct AppState {
     HWND chk_auto_vdd = nullptr;
     bool auto_manage_vdd = true;
     bool vdd_enabled_by_us = false;
+    bool vdd_op_in_progress = false;
     bool pending_start_after_vdd = false;
     bool pending_start_is_auto = false;
 
@@ -675,6 +679,99 @@ void RemoveTrayIcon() {
     g.tray_added = false;
 }
 
+int RecallAllWindowsToPrimary() {
+    HMONITOR primary = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(primary, &mi)) {
+        return 0;
+    }
+    const RECT work = mi.rcWork;
+    const int work_w = work.right - work.left;
+    const int work_h = work.bottom - work.top;
+
+    struct RecallCtx {
+        HMONITOR primary;
+        RECT work;
+        int work_w;
+        int work_h;
+        int moved;
+    } ctx{ primary, work, work_w, work_h, 0 };
+
+    EnumWindows([](HWND hwnd, LPARAM lParam) -> BOOL {
+        auto* c = reinterpret_cast<RecallCtx*>(lParam);
+        if (!IsWindowVisible(hwnd) || GetWindow(hwnd, GW_OWNER) != nullptr) return TRUE;
+        LONG_PTR ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if ((ex_style & WS_EX_TOOLWINDOW) != 0) return TRUE;
+
+        DWORD cloaked = 0;
+        if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+            return TRUE;
+        }
+
+        wchar_t cls[64]{};
+        GetClassNameW(hwnd, cls, 64);
+        if (wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0 ||
+            wcscmp(cls, L"Shell_TrayWnd") == 0 || wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0) {
+            return TRUE;
+        }
+
+        HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if (mon == c->primary) return TRUE;
+
+        WINDOWPLACEMENT wp{};
+        wp.length = sizeof(wp);
+        if (!GetWindowPlacement(hwnd, &wp)) return TRUE;
+
+        if (wp.showCmd == SW_SHOWMAXIMIZED) {
+            ShowWindow(hwnd, SW_RESTORE);
+            RECT wr{};
+            GetWindowRect(hwnd, &wr);
+            int w = std::min(static_cast<int>(wr.right - wr.left), c->work_w);
+            int h = std::min(static_cast<int>(wr.bottom - wr.top), c->work_h);
+            int nx = c->work.left + std::max(0, (c->work_w - w) / 2);
+            int ny = c->work.top + std::max(0, (c->work_h - h) / 2);
+            SetWindowPos(hwnd, nullptr, nx, ny, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            ShowWindow(hwnd, SW_MAXIMIZE);
+            ++c->moved;
+        } else if (wp.showCmd == SW_SHOWMINIMIZED) {
+            int w = std::min(static_cast<int>(wp.rcNormalPosition.right - wp.rcNormalPosition.left), c->work_w);
+            int h = std::min(static_cast<int>(wp.rcNormalPosition.bottom - wp.rcNormalPosition.top), c->work_h);
+            wp.rcNormalPosition.left = c->work.left + std::max(0, (c->work_w - w) / 2);
+            wp.rcNormalPosition.top = c->work.top + std::max(0, (c->work_h - h) / 2);
+            wp.rcNormalPosition.right = wp.rcNormalPosition.left + w;
+            wp.rcNormalPosition.bottom = wp.rcNormalPosition.top + h;
+            SetWindowPlacement(hwnd, &wp);
+            ++c->moved;
+        } else {
+            RECT wr{};
+            GetWindowRect(hwnd, &wr);
+            int w = std::min(static_cast<int>(wr.right - wr.left), c->work_w);
+            int h = std::min(static_cast<int>(wr.bottom - wr.top), c->work_h);
+            int nx = c->work.left + std::max(0, (c->work_w - w) / 2);
+            int ny = c->work.top + std::max(0, (c->work_h - h) / 2);
+            SetWindowPos(hwnd, nullptr, nx, ny, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            ++c->moved;
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+
+    return ctx.moved;
+}
+
+void DisableVirtualDisplayAsync() {
+    if (g.vdd_op_in_progress) return;
+    g.vdd_op_in_progress = true;
+    if (g.btn_enable_vdd) EnableWindow(g.btn_enable_vdd, FALSE);
+    if (g.btn_disable_vdd) EnableWindow(g.btn_disable_vdd, FALSE);
+    std::thread([]() {
+        std::wstring msg;
+        bool ok = DisableVirtualDisplay(msg);
+        auto* p = new std::wstring(msg);
+        PostMessageW(g.hwnd, WM_APP_VDD_RESULT, ok ? 2 : 0, reinterpret_cast<LPARAM>(p));
+    }).detach();
+}
+
 void ShowMainWindow(HWND hwnd) {
     ShowWindow(hwnd, SW_SHOW);
     ShowWindow(hwnd, SW_RESTORE);
@@ -881,6 +978,7 @@ void StartSession(bool is_auto) {
         bool thdr = (g.settings.hdr.hdr_mode != static_cast<uint8_t>(proto::HdrMode::Sdr));
         g.pending_start_after_vdd = true;
         g.pending_start_is_auto = is_auto;
+        g.vdd_op_in_progress = true;
         EnableWindow(g.btn_enable_vdd, FALSE);
         EnableWindow(g.btn_disable_vdd, FALSE);
         AppendLog(is_auto
@@ -913,13 +1011,9 @@ void StopSession(bool manual_stop) {
     UpdateTrayTooltip(L"Virtual Display Ultra — 等待 USB 接入");
     if (manual_stop && g.auto_manage_vdd && g.vdd_enabled_by_us) {
         g.vdd_enabled_by_us = false;
+        RecallAllWindowsToPrimary();
         AppendLog(L"正在自动关闭 2 号虚拟副屏（恢复单屏）...");
-        std::thread([]() {
-            std::wstring msg;
-            bool ok = DisableVirtualDisplay(msg);
-            auto* p = new std::wstring(msg);
-            PostMessageW(g.hwnd, WM_APP_VDD_RESULT, ok ? 2 : 0, reinterpret_cast<LPARAM>(p));
-        }).detach();
+        DisableVirtualDisplayAsync();
     }
 }
 
@@ -994,8 +1088,10 @@ void ShowTrayMenu(HWND hwnd) {
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (g.auto_start ? MF_CHECKED : 0), ID_TRAY_AUTO_START, L"开机自启动（免UAC托盘）");
     AppendMenuW(menu, MF_STRING | (g.auto_start_on_usb ? MF_CHECKED : 0), ID_TRAY_AUTO_USB, L"插上 USB 自动开启副屏");
-    AppendMenuW(menu, MF_STRING | (g.auto_manage_vdd ? MF_CHECKED : 0), ID_TRAY_AUTO_VDD, L"连接副屏自动打开虚拟屏");
+    AppendMenuW(menu, MF_STRING | (g.auto_manage_vdd ? MF_CHECKED : 0), ID_TRAY_AUTO_VDD, L"连接自动开/拔出关机自动关虚拟屏");
     AppendMenuW(menu, MF_STRING | (g.start_menu_shortcut ? MF_CHECKED : 0), ID_TRAY_START_MENU, L"添加到开始菜单");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, ID_TRAY_RECALL_WINDOWS, L"一键收回所有窗口到主屏 (Ctrl+Alt+Home)");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"彻底退出 Virtual Display Ultra");
 
@@ -1042,7 +1138,7 @@ void BuildUi(HWND hwnd) {
     g.btn_enable_vdd = MakeCtrl(L"BUTTON", L"启用虚拟副屏", BS_PUSHBUTTON, 248, 214, 104, 28, ID_BTN_ENABLE_VDD);
     g.btn_disable_vdd = MakeCtrl(L"BUTTON", L"禁用虚拟副屏", BS_PUSHBUTTON, 358, 214, 104, 28, ID_BTN_DISABLE_VDD);
     g.btn_open_disp_settings = MakeCtrl(L"BUTTON", L"打开 Windows 显示设置", BS_PUSHBUTTON, 468, 214, 164, 28, ID_BTN_OPEN_DISPLAY_SETTINGS);
-    g.chk_auto_vdd = MakeCtrl(L"BUTTON", L"连接副屏自动打开虚拟屏", BS_AUTOCHECKBOX, 642, 217, 232, 24, ID_CHK_AUTO_VDD);
+    g.chk_auto_vdd = MakeCtrl(L"BUTTON", L"连接自动开/拔出关机自动关虚拟屏", BS_AUTOCHECKBOX, 642, 217, 236, 24, ID_CHK_AUTO_VDD);
 
     MakeCtrl(L"STATIC", L"显示布局：", 0, 32, 256, 80, 22);
     g.cmb_layout = MakeCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 112, 252, 210, 200, ID_CMB_LAYOUT);
@@ -1146,7 +1242,10 @@ void BuildUi(HWND hwnd) {
     StartUsbWatcher();
     TriggerUsbProbe(300);
 
+    RegisterHotKey(hwnd, kHotkeyRecallWindows, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_HOME);
+
     AppendLog(L"Virtual Display Ultra 控制中心已就绪。默认声音=关闭、手写笔=关闭（非驻留）。");
+    AppendLog(L"[快捷键] 按 Ctrl + Alt + Home 可随时一键将副屏所有窗口收回主屏。");
     if (g.auto_start_on_usb) {
         AppendLog(L"[USB自动] 正在监听平板 USB 接入；关闭窗口时将最小化到右下角系统托盘。");
     }
@@ -1197,11 +1296,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             AppendLog(L"已刷新显示器列表。");
             break;
         case ID_BTN_ENABLE_VDD: {
+            if (g.vdd_op_in_progress) break;
             ReadSettingsFromUi();
             uint32_t tw = 3200, th = 2136;
             TargetSizeForLayout(g.settings.layout, tw, th);
             uint32_t tfps = g.settings.fps;
             bool thdr = (g.settings.hdr.hdr_mode != static_cast<uint8_t>(proto::HdrMode::Sdr));
+            g.vdd_op_in_progress = true;
             EnableWindow(g.btn_enable_vdd, FALSE);
             EnableWindow(g.btn_disable_vdd, FALSE);
             AppendLog(L"正在启用 2 号虚拟副屏并配置分辨率（如弹出 UAC 请点『是』）...");
@@ -1218,15 +1319,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 g.session.Stop();
                 SetWindowTextW(g.btn_start_stop, L"启动副屏服务");
             }
-            EnableWindow(g.btn_enable_vdd, FALSE);
-            EnableWindow(g.btn_disable_vdd, FALSE);
+            RecallAllWindowsToPrimary();
             AppendLog(L"正在禁用 2 号虚拟副屏并恢复单屏状态...");
-            std::thread([]() {
-                std::wstring msg;
-                bool ok = DisableVirtualDisplay(msg);
-                auto* p = new std::wstring(msg);
-                PostMessageW(g.hwnd, WM_APP_VDD_RESULT, ok ? 2 : 0, reinterpret_cast<LPARAM>(p));
-            }).detach();
+            DisableVirtualDisplayAsync();
             break;
         }
         case ID_BTN_OPEN_DISPLAY_SETTINGS:
@@ -1290,6 +1385,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case ID_TRAY_START_MENU:
             ApplyStartMenuToggle(!g.start_menu_shortcut);
             break;
+        case ID_TRAY_RECALL_WINDOWS: {
+            int moved = RecallAllWindowsToPrimary();
+            AppendLog(L"[快捷键] 已将 " + std::to_wstring(moved) + L" 个副屏窗口收回主屏。");
+            break;
+        }
         case ID_TRAY_EXIT:
             g.force_exit = true;
             DestroyWindow(hwnd);
@@ -1364,8 +1464,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
 
+    case WM_HOTKEY:
+        if (wParam == kHotkeyRecallWindows) {
+            int moved = RecallAllWindowsToPrimary();
+            AppendLog(L"[快捷键] Ctrl+Alt+Home：已将 " + std::to_wstring(moved) + L" 个副屏窗口收回主屏。");
+        }
+        return 0;
+
     case WM_APP_VDD_RESULT: {
         auto* p = reinterpret_cast<std::wstring*>(lParam);
+        g.vdd_op_in_progress = false;
         EnableWindow(g.btn_enable_vdd, TRUE);
         EnableWindow(g.btn_disable_vdd, TRUE);
         AppendLog(*p);
@@ -1476,12 +1584,26 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         delete p;
 
         if (state == TabletUsbState::Disconnected) {
+            bool was_ready = g.usb_device_ready;
+            bool was_running = g.session.IsRunning();
             g.usb_device_ready = false;
             g.last_connected_serial.clear();
             g.suppress_auto_start_until_unplug = false;
-            if (g.session.IsRunning() && !g.session.IsConnected()) {
-                AppendLog(L"[USB自动] 平板已断开，停止等待连接。");
+            if (was_running) {
+                AppendLog(L"[USB自动] 平板已断开，正在停止串流...");
                 StopSession(false);
+            }
+            if ((was_ready || was_running) && g.auto_manage_vdd && !g.vdd_op_in_progress) {
+                RefreshDisplays();
+                bool has_virtual = false;
+                for (const auto& d : g.displays) {
+                    if (d.is_virtual) { has_virtual = true; break; }
+                }
+                if (has_virtual) {
+                    int moved = RecallAllWindowsToPrimary();
+                    AppendLog(L"[虚拟屏] 检测到平板 USB 已拔出，已收回 " + std::to_wstring(moved) + L" 个窗口并正在自动关闭虚拟屏...");
+                    DisableVirtualDisplayAsync();
+                }
             }
         } else if (state == TabletUsbState::Ready) {
             bool newly_ready = !g.usb_device_ready;
@@ -1527,6 +1649,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
 
     case WM_DESTROY:
+        UnregisterHotKey(hwnd, kHotkeyRecallWindows);
         StopUsbWatcher();
         if (g.dev_notify) {
             UnregisterDeviceNotification(g.dev_notify);
@@ -1538,7 +1661,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         for (const auto& d : g.displays) {
             if (d.is_virtual) { has_active_vdd = true; break; }
         }
-        if (!g.is_shutdown && g.auto_manage_vdd && (g.vdd_enabled_by_us || has_active_vdd)) {
+        if (g.auto_manage_vdd && (g.vdd_enabled_by_us || has_active_vdd)) {
+            RecallAllWindowsToPrimary();
             std::wstring vdd_msg;
             DisableVirtualDisplay(vdd_msg);
             g.vdd_enabled_by_us = false;
