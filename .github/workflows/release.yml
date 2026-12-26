@@ -117,5 +117,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          $notes = "Automated Release $env:TAG (officially signed Android Release APK + Windows x64 Release).`n`nSHA-256: ``$env:SHA256```n`nNote: If upgrading from an older debug-signed APK, uninstall the old app once before installing this release; all future releases share the same certificate and update in-place."
-          gh release create $env:TAG $env:ZIP_PATH --title "Virtual Display Ultra $env:TAG" --notes $notes --generate-notes
+          @(
+            "Automated Release $env:TAG (officially signed Android Release APK + Windows x64 Release).",
+            "",
+            "SHA-256: ``$env:SHA256``",
+            "",
+            "Note: If upgrading from an older debug-signed APK, uninstall the old app once before installing this release; all future releases share the same certificate and update in-place."
+          ) | Set-Content -Path release_notes.md -Encoding utf8
+          gh release create $env:TAG $env:ZIP_PATH --title "Virtual Display Ultra $env:TAG" --notes-file release_notes.md --generate-notes

@@ -2,6 +2,16 @@
 
 All notable changes to **Virtual Display Ultra** are documented in this file.
 
+## [v0.5.1] - 2026-12-26
+
+### Added
+- **「连接副屏自动打开虚拟屏」option** (`gui_main.cpp`): explicit checkbox in both the main GUI and system tray right-click menu (persisted as `[Display] AutoManageVdd=1`, enabled by default).
+- **Unified Android Release signing & automated tag releases** (`android/app/build.gradle.kts`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`): CI and local maintainer builds now share the same Release signing certificate (SHA-256 `A9:E9:81:70:2A:66:3E:E8:17:14:C4:73:E0:9B:11:3A:C5:D7:1B:FB:9D:15:32:45:9C:4B:A1:71:8D:EE:5B:4E`), verified via `apksigner`. Pushing a `v*` tag automatically builds, packages, and publishes the GitHub Release ZIP.
+
+### Fixed
+- USB auto-connect now automatically enables the virtual display when none is active instead of skipping it (`gui_main.cpp`).
+- After enabling the virtual display, `RefreshDisplays(true)` now explicitly switches the capture target to the newly created `[VIRTUAL]` display instead of staying on primary monitor `0` (`gui_main.cpp`).
+
 ## [v0.5.0] - 2026-12-26
 
 ### Added
