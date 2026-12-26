@@ -7,6 +7,9 @@
 #include <dbt.h>
 #include <mmsystem.h>
 #include <shellapi.h>
+#include <shlobj.h>
+#include <shobjidl.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <atomic>
@@ -79,6 +82,7 @@ enum ControlId : int {
     ID_CHK_FORCE_CFR,
     ID_CHK_AUTO_START,
     ID_CHK_AUTO_USB,
+    ID_CHK_START_MENU,
     ID_CHK_AUTO_PROFILE,
 
     ID_TRAY_SHOW = 1401,
@@ -86,6 +90,7 @@ enum ControlId : int {
     ID_TRAY_AUTO_START,
     ID_TRAY_AUTO_USB,
     ID_TRAY_AUTO_VDD,
+    ID_TRAY_START_MENU,
     ID_TRAY_EXIT,
 };
 
@@ -115,6 +120,7 @@ struct AppState {
     HWND btn_idr = nullptr;
     HWND chk_auto_start = nullptr;
     HWND chk_auto_usb = nullptr;
+    HWND chk_start_menu = nullptr;
     HWND chk_auto_profile = nullptr;
     HWND btn_scan_profile = nullptr;
     HWND lbl_usb_watch = nullptr;
@@ -123,11 +129,13 @@ struct AppState {
     // Startup, tray & USB watcher state
     bool auto_start = true;
     bool auto_start_on_usb = true;
+    bool start_menu_shortcut = false;
     bool auto_profile_match = true;
     bool profile_scan_in_progress = false;
     std::wstring last_connected_serial;
     DeviceProfile active_profile;
     bool force_exit = false;
+    bool is_shutdown = false;
     bool tray_added = false;
     bool tray_balloon_shown = false;
     bool usb_device_ready = false;
@@ -209,7 +217,68 @@ std::wstring IniPath() {
     return ini;
 }
 
-bool IsAutoStartEnabled() {
+std::wstring StartMenuShortcutPath() {
+    PWSTR programs_dir = nullptr;
+    std::wstring result;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Programs, 0, nullptr, &programs_dir)) && programs_dir) {
+        result = std::wstring(programs_dir) + L"\\Virtual Display Ultra.lnk";
+        CoTaskMemFree(programs_dir);
+    }
+    return result;
+}
+
+bool HasStartMenuShortcut() {
+    std::wstring lnk = StartMenuShortcutPath();
+    return !lnk.empty() && GetFileAttributesW(lnk.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+bool SetStartMenuShortcut(bool enable, std::wstring& out_err) {
+    std::wstring lnk = StartMenuShortcutPath();
+    if (lnk.empty()) {
+        out_err = L"无法定位 Windows 开始菜单目录。";
+        return false;
+    }
+    if (!enable) {
+        if (GetFileAttributesW(lnk.c_str()) == INVALID_FILE_ATTRIBUTES || DeleteFileW(lnk.c_str())) {
+            return true;
+        }
+        out_err = L"移除开始菜单快捷方式失败 (err=" + std::to_wstring(GetLastError()) + L")";
+        return false;
+    }
+
+    Microsoft::WRL::ComPtr<IShellLinkW> shell_link;
+    HRESULT hr = CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&shell_link));
+    if (FAILED(hr)) {
+        out_err = L"创建快捷方式组件失败 (hr=" + std::to_wstring(hr) + L")";
+        return false;
+    }
+
+    std::wstring exe = ExePath();
+    std::wstring work_dir = exe;
+    auto slash = work_dir.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) {
+        work_dir = work_dir.substr(0, slash);
+    }
+
+    shell_link->SetPath(exe.c_str());
+    shell_link->SetWorkingDirectory(work_dir.c_str());
+    shell_link->SetDescription(L"Virtual Display Ultra — 低延迟 USB 有线副屏控制中心");
+
+    Microsoft::WRL::ComPtr<IPersistFile> pf;
+    hr = shell_link.As(&pf);
+    if (FAILED(hr)) {
+        out_err = L"获取 IPersistFile 接口失败。";
+        return false;
+    }
+    hr = pf->Save(lnk.c_str(), TRUE);
+    if (FAILED(hr)) {
+        out_err = L"保存开始菜单快捷方式失败 (hr=" + std::to_wstring(hr) + L")";
+        return false;
+    }
+    return true;
+}
+
+bool HasRunRegEntry() {
     HKEY hkey = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunRegPath, 0, KEY_READ, &hkey) != ERROR_SUCCESS) {
         return false;
@@ -221,32 +290,89 @@ bool IsAutoStartEnabled() {
     return (rc == ERROR_SUCCESS && type == REG_SZ && size > sizeof(wchar_t));
 }
 
+bool HasAutoStartTask() {
+    unsigned long ec = 1;
+    RunProcessCapture(L"schtasks.exe /Query /TN \"VirtualDisplayUltra\"", ec);
+    return ec == 0;
+}
+
+bool RunElevatedSchtasks(const std::wstring& args, DWORD& out_exit_code) {
+    out_exit_code = 1;
+    if (IsProcessElevated()) {
+        unsigned long ec = 1;
+        RunProcessCapture(L"schtasks.exe " + args, ec);
+        out_exit_code = ec;
+        return ec == 0;
+    }
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+    sei.lpVerb = L"runas";
+    sei.lpFile = L"schtasks.exe";
+    sei.lpParameters = args.c_str();
+    sei.nShow = SW_HIDE;
+    if (!ShellExecuteExW(&sei)) {
+        out_exit_code = GetLastError();
+        return false;
+    }
+    if (sei.hProcess) {
+        WaitForSingleObject(sei.hProcess, 15000);
+        GetExitCodeProcess(sei.hProcess, &out_exit_code);
+        CloseHandle(sei.hProcess);
+    }
+    return out_exit_code == 0;
+}
+
+bool IsAutoStartEnabled() {
+    return HasAutoStartTask() || HasRunRegEntry();
+}
+
+void DeleteRunRegValue() {
+    HKEY hkey = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunRegPath, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &hkey, nullptr) == ERROR_SUCCESS) {
+        RegDeleteValueW(hkey, kRunRegValueName);
+        RegDeleteValueW(hkey, kLegacyRunRegValueName);
+        RegCloseKey(hkey);
+    }
+}
+
 bool SetAutoStartEnabled(bool enable, std::wstring& out_err) {
+    if (!enable) {
+        DeleteRunRegValue();
+        if (HasAutoStartTask()) {
+            DWORD ec = 0;
+            RunElevatedSchtasks(L"/Delete /F /TN \"VirtualDisplayUltra\"", ec);
+        }
+        return true;
+    }
+
+    // Try elevated logon Scheduled Task first so boot startup runs with zero UAC prompts when opening MttVDD.
+    std::wstring tr = L"\\\"" + ExePath() + L"\\\" --minimized";
+    std::wstring task_args = L"/Create /F /TN \"VirtualDisplayUltra\" /SC ONLOGON /RL HIGHEST /TR \"" + tr + L"\"";
+    DWORD task_ec = 1;
+    if (RunElevatedSchtasks(task_args, task_ec)) {
+        DeleteRunRegValue();
+        return true;
+    }
+
+    // Fallback to standard HKCU\Run if user declined UAC.
     HKEY hkey = nullptr;
     LONG rc = RegCreateKeyExW(HKEY_CURRENT_USER, kRunRegPath, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &hkey, nullptr);
     if (rc != ERROR_SUCCESS) {
         out_err = L"无法打开开机启动注册表项 (err=" + std::to_wstring(rc) + L")";
         return false;
     }
-    if (enable) {
-        std::wstring cmd = L"\"" + ExePath() + L"\" --minimized";
-        const DWORD bytes = static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t));
-        rc = RegSetValueExW(hkey, kRunRegValueName, 0, REG_SZ, reinterpret_cast<const BYTE*>(cmd.c_str()), bytes);
-        RegDeleteValueW(hkey, kLegacyRunRegValueName);
-        RegCloseKey(hkey);
-        if (rc != ERROR_SUCCESS) {
-            out_err = L"写入开机启动项失败 (err=" + std::to_wstring(rc) + L")";
-            return false;
-        }
-        return true;
-    }
-    rc = RegDeleteValueW(hkey, kRunRegValueName);
+    std::wstring cmd = L"\"" + ExePath() + L"\" --minimized";
+    const DWORD bytes = static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t));
+    rc = RegSetValueExW(hkey, kRunRegValueName, 0, REG_SZ, reinterpret_cast<const BYTE*>(cmd.c_str()), bytes);
+    RegDeleteValueW(hkey, kLegacyRunRegValueName);
     RegCloseKey(hkey);
-    if (rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND) {
-        return true;
+    if (rc != ERROR_SUCCESS) {
+        out_err = L"写入开机启动项失败 (err=" + std::to_wstring(rc) + L")";
+        return false;
     }
-    out_err = L"删除开机启动项失败 (err=" + std::to_wstring(rc) + L")";
-    return false;
+    out_err = L"未授予管理员权限，已回退为普通开机自启（首次自动开虚拟屏时仍可能弹出一次 UAC）。";
+    return true;
 }
 
 std::wstring DefaultApkPath() {
@@ -310,6 +436,7 @@ void LoadSettings() {
     } else {
         g.auto_start = IsAutoStartEnabled();
     }
+    g.start_menu_shortcut = HasStartMenuShortcut();
 }
 
 void SaveSettings() {
@@ -571,7 +698,7 @@ void StartUsbWatcher() {
             bool should_probe = false;
             {
                 std::unique_lock<std::mutex> lock(g.usb_mtx);
-                g.usb_cv.wait_for(lock, std::chrono::milliseconds(3000), []() {
+                g.usb_cv.wait_for(lock, std::chrono::milliseconds(1200), []() {
                     return g.usb_watch_stop.load() || g.usb_probe_requested;
                 });
                 if (g.usb_watch_stop.load()) break;
@@ -635,6 +762,7 @@ void SyncUiFromSettings() {
     SendMessageW(g.chk_auto_vdd, BM_SETCHECK, g.auto_manage_vdd ? BST_CHECKED : BST_UNCHECKED, 0);
     if (g.chk_auto_start) SendMessageW(g.chk_auto_start, BM_SETCHECK, g.auto_start ? BST_CHECKED : BST_UNCHECKED, 0);
     if (g.chk_auto_usb) SendMessageW(g.chk_auto_usb, BM_SETCHECK, g.auto_start_on_usb ? BST_CHECKED : BST_UNCHECKED, 0);
+    if (g.chk_start_menu) SendMessageW(g.chk_start_menu, BM_SETCHECK, g.start_menu_shortcut ? BST_CHECKED : BST_UNCHECKED, 0);
     if (g.chk_auto_profile) SendMessageW(g.chk_auto_profile, BM_SETCHECK, g.auto_profile_match ? BST_CHECKED : BST_UNCHECKED, 0);
     UpdateProfileLabel();
     UpdateUsbWatchLabel();
@@ -799,9 +927,13 @@ void ApplyAutoStartToggle(bool enable) {
     std::wstring err;
     if (SetAutoStartEnabled(enable, err)) {
         g.auto_start = enable;
-        AppendLog(enable
-            ? L"[启动] 已开启 Windows 开机自启动（登录时自动最小化到系统托盘）。"
-            : L"[启动] 已关闭 Windows 开机自启动。");
+        if (enable && !err.empty()) {
+            AppendLog(L"[启动] " + err);
+        } else {
+            AppendLog(enable
+                ? L"[启动] 已开启 Windows 免 UAC 管理员开机自启动（登录自动最小化到托盘，插线秒开虚拟屏）。"
+                : L"[启动] 已关闭 Windows 开机自启动。");
+        }
     } else {
         g.auto_start = IsAutoStartEnabled();
         AppendLog(L"[启动] " + err);
@@ -809,6 +941,21 @@ void ApplyAutoStartToggle(bool enable) {
     }
     SyncUiFromSettings();
     SaveSettings();
+}
+
+void ApplyStartMenuToggle(bool enable) {
+    std::wstring err;
+    if (SetStartMenuShortcut(enable, err)) {
+        g.start_menu_shortcut = enable;
+        AppendLog(enable
+            ? L"[开始菜单] 已创建开始菜单快捷方式：Virtual Display Ultra。"
+            : L"[开始菜单] 已从开始菜单移除快捷方式。");
+    } else {
+        g.start_menu_shortcut = HasStartMenuShortcut();
+        AppendLog(L"[开始菜单] " + err);
+        MessageBoxW(g.hwnd, err.c_str(), L"Virtual Display Ultra 开始菜单", MB_ICONWARNING);
+    }
+    SyncUiFromSettings();
 }
 
 void ApplyAutoUsbToggle(bool enable) {
@@ -845,9 +992,10 @@ void ShowTrayMenu(HWND hwnd) {
     AppendMenuW(menu, MF_STRING, ID_TRAY_SHOW, L"显示控制中心");
     AppendMenuW(menu, MF_STRING, ID_TRAY_TOGGLE_START, g.session.IsRunning() ? L"停止副屏服务" : L"启动副屏服务");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING | (g.auto_start ? MF_CHECKED : 0), ID_TRAY_AUTO_START, L"开机自启动（最小化到托盘）");
+    AppendMenuW(menu, MF_STRING | (g.auto_start ? MF_CHECKED : 0), ID_TRAY_AUTO_START, L"开机自启动（免UAC托盘）");
     AppendMenuW(menu, MF_STRING | (g.auto_start_on_usb ? MF_CHECKED : 0), ID_TRAY_AUTO_USB, L"插上 USB 自动开启副屏");
     AppendMenuW(menu, MF_STRING | (g.auto_manage_vdd ? MF_CHECKED : 0), ID_TRAY_AUTO_VDD, L"连接副屏自动打开虚拟屏");
+    AppendMenuW(menu, MF_STRING | (g.start_menu_shortcut ? MF_CHECKED : 0), ID_TRAY_START_MENU, L"添加到开始菜单");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"彻底退出 Virtual Display Ultra");
 
@@ -875,9 +1023,10 @@ void BuildUi(HWND hwnd) {
     g.btn_start_stop = MakeCtrl(L"BUTTON", L"启动副屏服务", BS_DEFPUSHBUTTON, 678, 36, 112, 32, ID_BTN_START_STOP, true);
     g.btn_idr = MakeCtrl(L"BUTTON", L"刷新帧", BS_PUSHBUTTON, 798, 36, 76, 32, ID_BTN_IDR);
 
-    g.chk_auto_start = MakeCtrl(L"BUTTON", L"开机自启动（最小化到托盘）", BS_AUTOCHECKBOX, 30, 78, 230, 24, ID_CHK_AUTO_START);
-    g.chk_auto_usb = MakeCtrl(L"BUTTON", L"插上 USB 自动开启副屏", BS_AUTOCHECKBOX, 270, 78, 230, 24, ID_CHK_AUTO_USB);
-    g.lbl_usb_watch = MakeCtrl(L"STATIC", L"USB 监听：已开启（关闭窗口将驻留托盘）", 0, 512, 80, 360, 22);
+    g.chk_auto_start = MakeCtrl(L"BUTTON", L"开机自启动（免UAC托盘）", BS_AUTOCHECKBOX, 30, 78, 210, 24, ID_CHK_AUTO_START);
+    g.chk_auto_usb = MakeCtrl(L"BUTTON", L"插上 USB 自动开启副屏", BS_AUTOCHECKBOX, 246, 78, 188, 24, ID_CHK_AUTO_USB);
+    g.chk_start_menu = MakeCtrl(L"BUTTON", L"添加到开始菜单", BS_AUTOCHECKBOX, 440, 78, 132, 24, ID_CHK_START_MENU);
+    g.lbl_usb_watch = MakeCtrl(L"STATIC", L"USB 监听：已开启（关闭窗口将驻留托盘）", 0, 578, 80, 296, 22);
 
     g.chk_auto_profile = MakeCtrl(L"BUTTON", L"扫描屏幕性能并自动匹配（按设备固定）", BS_AUTOCHECKBOX, 30, 110, 278, 24, ID_CHK_AUTO_PROFILE);
     g.btn_scan_profile = MakeCtrl(L"BUTTON", L"扫描并固定设备配置", BS_PUSHBUTTON, 314, 107, 148, 28, ID_BTN_SCAN_PROFILE);
@@ -995,7 +1144,7 @@ void BuildUi(HWND hwnd) {
     g.dev_notify = RegisterDeviceNotificationW(hwnd, &dbf, DEVICE_NOTIFY_WINDOW_HANDLE);
 
     StartUsbWatcher();
-    TriggerUsbProbe(1500);
+    TriggerUsbProbe(300);
 
     AppendLog(L"Virtual Display Ultra 控制中心已就绪。默认声音=关闭、手写笔=关闭（非驻留）。");
     if (g.auto_start_on_usb) {
@@ -1110,6 +1259,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case ID_CHK_AUTO_USB:
             ApplyAutoUsbToggle(SendMessageW(g.chk_auto_usb, BM_GETCHECK, 0, 0) == BST_CHECKED);
             break;
+        case ID_CHK_START_MENU:
+            ApplyStartMenuToggle(SendMessageW(g.chk_start_menu, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            break;
         case ID_CHK_AUTO_PROFILE:
             ReadSettingsFromUi(true);
             break;
@@ -1134,6 +1286,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
         case ID_TRAY_AUTO_VDD:
             ApplyAutoVddToggle(!g.auto_manage_vdd);
+            break;
+        case ID_TRAY_START_MENU:
+            ApplyStartMenuToggle(!g.start_menu_shortcut);
             break;
         case ID_TRAY_EXIT:
             g.force_exit = true;
@@ -1299,7 +1454,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_DEVICECHANGE:
         if (wParam == DBT_DEVICEARRIVAL || wParam == DBT_DEVICEREMOVECOMPLETE || wParam == DBT_DEVNODES_CHANGED) {
-            TriggerUsbProbe(900);
+            TriggerUsbProbe(400);
         }
         return TRUE;
 
@@ -1366,6 +1521,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
 
     case WM_ENDSESSION:
+        g.is_shutdown = true;
         g.force_exit = true;
         DestroyWindow(hwnd);
         return 0;
@@ -1382,7 +1538,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         for (const auto& d : g.displays) {
             if (d.is_virtual) { has_active_vdd = true; break; }
         }
-        if (g.auto_manage_vdd && (g.vdd_enabled_by_us || has_active_vdd)) {
+        if (!g.is_shutdown && g.auto_manage_vdd && (g.vdd_enabled_by_us || has_active_vdd)) {
             std::wstring vdd_msg;
             DisableVirtualDisplay(vdd_msg);
             g.vdd_enabled_by_us = false;
@@ -1398,13 +1554,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdShow) {
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     const std::wstring cmdline = lpCmdLine ? lpCmdLine : L"";
+    if (cmdline.find(L"--create-start-menu-only") != std::wstring::npos) {
+        std::wstring err;
+        bool ok = SetStartMenuShortcut(true, err);
+        CoUninitialize();
+        return ok ? 0 : 1;
+    }
     if (cmdline.find(L"--enable-autostart-only") != std::wstring::npos) {
         std::wstring ini = IniPath();
         std::wstring err;
         bool ok = SetAutoStartEnabled(true, err);
         WritePrivateProfileStringW(L"Startup", L"AutoStartInitialized", L"1", ini.c_str());
         WritePrivateProfileStringW(L"Startup", L"AutoStartOnUsb", L"1", ini.c_str());
+        CoUninitialize();
         return ok ? 0 : 1;
     }
 
@@ -1465,5 +1629,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
 
     timeEndPeriod(1);
     if (single_mutex) CloseHandle(single_mutex);
+    CoUninitialize();
     return static_cast<int>(m.wParam);
 }

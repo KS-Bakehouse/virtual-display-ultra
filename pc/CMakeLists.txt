@@ -55,4 +55,5 @@ target_link_libraries(VirtualDisplayUltra PRIVATE
     uxtheme
     dwmapi
     shell32
+    ole32
 )
