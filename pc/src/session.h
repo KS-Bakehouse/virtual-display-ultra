@@ -65,6 +65,7 @@ public:
 
 private:
     void WorkerMain(HostSettings settings);
+    void CloseAllSockets();
     void EmitLog(const std::wstring& msg);
     void EmitStatus(const std::wstring& state, double fps, double mbps, double encode_ms, bool connected);
     bool SendControlPacket(proto::MsgType type, const void* payload, uint32_t size);

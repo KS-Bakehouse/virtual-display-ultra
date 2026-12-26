@@ -366,6 +366,15 @@ void HostSession::EmitStatus(const std::wstring& state, double fps, double mbps,
 
 bool HostSession::Start(const HostSettings& settings) {
     if (running_.load()) return false;
+    // Safely join any previously finished worker thread before reassigning std::thread
+    // (overwriting a joinable std::thread invokes std::terminate / ucrtbase.dll 0xc0000409!).
+    if (worker_.joinable()) {
+        if (worker_.get_id() != std::this_thread::get_id()) {
+            worker_.join();
+        } else {
+            worker_.detach();
+        }
+    }
     {
         std::lock_guard<std::mutex> lock(settings_mutex_);
         settings_ = settings;
@@ -378,25 +387,27 @@ bool HostSession::Start(const HostSettings& settings) {
     return true;
 }
 
+void HostSession::CloseAllSockets() {
+    std::lock_guard<std::mutex> lock(sock_mutex_);
+    SOCKET cs = ToSocket(ctrl_sock_);
+    SOCKET vs = ToSocket(vid_sock_);
+    SOCKET cl = ToSocket(ctrl_listen_);
+    SOCKET vl = ToSocket(vid_listen_);
+    CloseSocket(cs);
+    CloseSocket(vs);
+    CloseSocket(cl);
+    CloseSocket(vl);
+    ctrl_sock_ = FromSocket(INVALID_SOCKET);
+    vid_sock_ = FromSocket(INVALID_SOCKET);
+    ctrl_listen_ = FromSocket(INVALID_SOCKET);
+    vid_listen_ = FromSocket(INVALID_SOCKET);
+}
+
 void HostSession::Stop() {
     running_.store(false);
     connected_.store(false);
-    {
-        std::lock_guard<std::mutex> lock(sock_mutex_);
-        SOCKET cs = ToSocket(ctrl_sock_);
-        SOCKET vs = ToSocket(vid_sock_);
-        SOCKET cl = ToSocket(ctrl_listen_);
-        SOCKET vl = ToSocket(vid_listen_);
-        CloseSocket(cs);
-        CloseSocket(vs);
-        CloseSocket(cl);
-        CloseSocket(vl);
-        ctrl_sock_ = FromSocket(INVALID_SOCKET);
-        vid_sock_ = FromSocket(INVALID_SOCKET);
-        ctrl_listen_ = FromSocket(INVALID_SOCKET);
-        vid_listen_ = FromSocket(INVALID_SOCKET);
-    }
-    if (worker_.joinable()) {
+    CloseAllSockets();
+    if (worker_.joinable() && worker_.get_id() != std::this_thread::get_id()) {
         worker_.join();
     }
 }
@@ -475,7 +486,7 @@ void HostSession::UpdateSettingsLive(const HostSettings& new_settings) {
     }
 }
 
-void HostSession::WorkerMain(HostSettings settings) {
+void HostSession::WorkerMain(HostSettings settings) try {
     auto displays = EnumerateDisplays();
     if (displays.empty()) {
         EmitLog(L"[错误] 未枚举到任何 DXGI 显示器输出。");
@@ -556,10 +567,15 @@ void HostSession::WorkerMain(HostSettings settings) {
 
     if (settings.auto_adb_reverse && adb_ready) {
         EmitStatus(L"正在自动唤醒平板并直连...", 0, 0, 0, false);
-        std::thread([this]() {
+        std::function<void(const std::wstring&)> log_fn;
+        {
+            std::lock_guard<std::mutex> lock(cb_mutex_);
+            log_fn = callbacks_.on_log;
+        }
+        std::thread([log_fn]() {
             std::wstring launch_log;
             LaunchTabletClientAutoConnect(launch_log);
-            EmitLog(L"[ADB] " + launch_log);
+            if (log_fn) log_fn(L"[ADB] " + launch_log);
         }).detach();
     } else {
         EmitStatus(L"等待平板连接 (USB 27190/27191)...", 0, 0, 0, false);
@@ -569,7 +585,9 @@ void HostSession::WorkerMain(HostSettings settings) {
     if (!running_.load() || cs == INVALID_SOCKET || vs == INVALID_SOCKET) {
         CloseSocket(cs);
         CloseSocket(vs);
-        Stop();
+        running_.store(false);
+        connected_.store(false);
+        CloseAllSockets();
         CleanupWinsock();
         EmitStatus(L"已停止", 0, 0, 0, false);
         return;
@@ -616,7 +634,9 @@ void HostSession::WorkerMain(HostSettings settings) {
     if (!capture.Initialize(disp.adapter_idx, disp.output_idx)) {
         EmitLog(L"[错误] DXGI 桌面采集初始化失败。");
         EmitStatus(L"采集失败", 0, 0, 0, false);
-        Stop();
+        running_.store(false);
+        connected_.store(false);
+        CloseAllSockets();
         CleanupWinsock();
         return;
     }
@@ -662,7 +682,9 @@ void HostSession::WorkerMain(HostSettings settings) {
 
     if (!init_pipeline(CurrentSettings())) {
         EmitStatus(L"编码管线失败", 0, 0, 0, false);
-        Stop();
+        running_.store(false);
+        connected_.store(false);
+        CloseAllSockets();
         CleanupWinsock();
         return;
     }
@@ -854,26 +876,26 @@ void HostSession::WorkerMain(HostSettings settings) {
     running_.store(false);
     connected_.store(false);
     q_cv.notify_all();
-    {
-        std::lock_guard<std::mutex> lock(sock_mutex_);
-        SOCKET c_s = ToSocket(ctrl_sock_);
-        SOCKET v_s = ToSocket(vid_sock_);
-        SOCKET c_l = ToSocket(ctrl_listen_);
-        SOCKET v_l = ToSocket(vid_listen_);
-        CloseSocket(c_s);
-        CloseSocket(v_s);
-        CloseSocket(c_l);
-        CloseSocket(v_l);
-        ctrl_sock_ = FromSocket(INVALID_SOCKET);
-        vid_sock_ = FromSocket(INVALID_SOCKET);
-        ctrl_listen_ = FromSocket(INVALID_SOCKET);
-        vid_listen_ = FromSocket(INVALID_SOCKET);
-    }
+    CloseAllSockets();
     if (sender_thread.joinable()) sender_thread.join();
     if (ctrl_thread.joinable()) ctrl_thread.join();
     CleanupWinsock();
     EmitStatus(L"已停止", 0, 0, 0, false);
     EmitLog(L"[服务] 会话已安全结束（无残留进程/句柄）。");
+} catch (const std::exception& e) {
+    running_.store(false);
+    connected_.store(false);
+    CloseAllSockets();
+    CleanupWinsock();
+    EmitLog(L"[错误] 会话线程异常退出：" + Utf8ToWide(e.what()));
+    EmitStatus(L"已停止", 0, 0, 0, false);
+} catch (...) {
+    running_.store(false);
+    connected_.store(false);
+    CloseAllSockets();
+    CleanupWinsock();
+    EmitLog(L"[错误] 会话线程发生未知异常，已安全停止。");
+    EmitStatus(L"已停止", 0, 0, 0, false);
 }
 
 } // namespace paddisplay::host

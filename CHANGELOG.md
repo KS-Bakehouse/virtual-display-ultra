@@ -2,6 +2,15 @@
 
 All notable changes to **Virtual Display Ultra** are documented in this file.
 
+## [v0.5.2] - 2026-12-26
+
+### Fixed
+- **PC host crash (`ucrtbase.dll 0xc0000409` / `std::terminate`)** (`session.h`, `session.cpp`, `device_profile.cpp`):
+  - Fixed `HostSession::Start()` overwriting a joinable `std::thread` (`worker_`) after a previous session exited on its own.
+  - Fixed `HostSession::WorkerMain()` calling `Stop()` (which tried to `worker_.join()` on itself!).
+  - Stopped detached ADB auto-launch thread from capturing raw `this` pointer; added `CloseAllSockets()`, `try/catch` guards in `WorkerMain()`, and `std::stoul` exception guard in `device_profile.cpp`.
+- **Android disconnect crash (`InterruptedException`)** (`StreamClient.kt`): handled `InterruptedException` in `PadDisplay-DecodeDrain` thread when shutting down a session.
+
 ## [v0.5.1] - 2026-12-26
 
 ### Added

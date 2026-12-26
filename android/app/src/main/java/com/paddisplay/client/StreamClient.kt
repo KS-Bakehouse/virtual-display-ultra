@@ -397,20 +397,25 @@ class StreamClient(
 
             val drainThread = thread(name = "PadDisplay-DecodeDrain") {
                 val info = MediaCodec.BufferInfo()
-                while (running.get()) {
-                    val mc = synchronized(decoderLock) { decoder }
-                    if (mc == null) {
-                        Thread.sleep(5)
-                        continue
-                    }
-                    try {
-                        val outIdx = mc.dequeueOutputBuffer(info, 4000)
-                        if (outIdx >= 0) {
-                            mc.releaseOutputBuffer(outIdx, true)
+                try {
+                    while (running.get() && !Thread.currentThread().isInterrupted) {
+                        val mc = synchronized(decoderLock) { decoder }
+                        if (mc == null) {
+                            Thread.sleep(5)
+                            continue
                         }
-                    } catch (_: Exception) {
-                        Thread.sleep(5)
+                        try {
+                            val outIdx = mc.dequeueOutputBuffer(info, 4000)
+                            if (outIdx >= 0) {
+                                mc.releaseOutputBuffer(outIdx, true)
+                            }
+                        } catch (ie: InterruptedException) {
+                            break
+                        } catch (_: Exception) {
+                            Thread.sleep(5)
+                        }
                     }
+                } catch (_: InterruptedException) {
                 }
             }
 

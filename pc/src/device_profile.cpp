@@ -85,8 +85,12 @@ void ParseDisplayMetrics(const std::wstring& dumpsys_display, const std::wstring
         size_t end = x_pos + 1;
         while (end < line.size() && iswdigit(line[end])) ++end;
         if (start == x_pos || end == x_pos + 1) return false;
-        ow = static_cast<uint32_t>(std::stoul(line.substr(start, x_pos - start)));
-        oh = static_cast<uint32_t>(std::stoul(line.substr(x_pos + 1, end - (x_pos + 1))));
+        try {
+            ow = static_cast<uint32_t>(std::stoul(line.substr(start, x_pos - start)));
+            oh = static_cast<uint32_t>(std::stoul(line.substr(x_pos + 1, end - (x_pos + 1))));
+        } catch (...) {
+            return false;
+        }
         return ow >= 640 && oh >= 480;
     };
 
