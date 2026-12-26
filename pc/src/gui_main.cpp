@@ -85,6 +85,7 @@ enum ControlId : int {
     ID_TRAY_TOGGLE_START,
     ID_TRAY_AUTO_START,
     ID_TRAY_AUTO_USB,
+    ID_TRAY_AUTO_VDD,
     ID_TRAY_EXIT,
 };
 
@@ -150,6 +151,7 @@ struct AppState {
     bool auto_manage_vdd = true;
     bool vdd_enabled_by_us = false;
     bool pending_start_after_vdd = false;
+    bool pending_start_is_auto = false;
 
     HWND cmb_layout = nullptr;
     HWND cmb_fps = nullptr;
@@ -416,20 +418,22 @@ void UpdateProfileLabel() {
 }
 
 void UpdateVddStatusLabel() {
-    bool has_secondary = false;
+    bool has_virtual = false;
     for (const auto& d : g.displays) {
-        if (!d.is_primary) { has_secondary = true; break; }
+        if (d.is_virtual) { has_virtual = true; break; }
     }
-    if (has_secondary) {
+    if (has_virtual) {
         wchar_t buf[128]{};
-        _snwprintf_s(buf, _TRUNCATE, L"2号副屏：已就绪（共 %zu 块屏幕）", g.displays.size());
+        _snwprintf_s(buf, _TRUNCATE, L"虚拟副屏：已就绪（共 %zu 块屏）", g.displays.size());
         SetWindowTextW(g.lbl_vdd_status, buf);
+    } else if (g.auto_manage_vdd) {
+        SetWindowTextW(g.lbl_vdd_status, L"虚拟副屏：未启用（连接时自动打开）");
     } else {
-        SetWindowTextW(g.lbl_vdd_status, L"2号副屏：未启用（当前仅主屏，请点启用）");
+        SetWindowTextW(g.lbl_vdd_status, L"虚拟副屏：未启用");
     }
 }
 
-void RefreshDisplays() {
+void RefreshDisplays(bool prefer_virtual = false) {
     int prev_sel = g.settings.output_index;
     g.displays = EnumerateDisplays();
     SendMessageW(g.cmb_display, CB_RESETCONTENT, 0, 0);
@@ -443,10 +447,16 @@ void RefreshDisplays() {
         SendMessageW(g.cmb_display, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(buf));
     }
     if (!g.displays.empty()) {
+        if (prefer_virtual) {
+            for (size_t i = 0; i < g.displays.size(); ++i) {
+                if (g.displays[i].is_virtual) { select_idx = static_cast<int>(i); break; }
+            }
+        }
         // Keep the user's explicit display selection if still valid.
-        if (prev_sel >= 0 && prev_sel < static_cast<int>(g.displays.size())) {
+        if (select_idx < 0 && prev_sel >= 0 && prev_sel < static_cast<int>(g.displays.size())) {
             select_idx = prev_sel;
-        } else {
+        }
+        if (select_idx < 0) {
             // Otherwise prefer virtual display, then first secondary, then primary.
             for (size_t i = 0; i < g.displays.size(); ++i) {
                 if (g.displays[i].is_virtual) { select_idx = static_cast<int>(i); break; }
@@ -729,27 +739,26 @@ void CheckTabletAsync() {
 }
 
 void StartSession(bool is_auto) {
-    if (g.session.IsRunning()) return;
+    if (g.session.IsRunning() || g.pending_start_after_vdd) return;
     ReadSettingsFromUi();
     RefreshDisplays();
-    bool has_secondary = false;
+    bool has_virtual = false;
     for (const auto& d : g.displays) {
-        if (!d.is_primary) { has_secondary = true; break; }
+        if (d.is_virtual) { has_virtual = true; break; }
     }
-    if (g.auto_manage_vdd && !has_secondary) {
-        if (is_auto) {
-            AppendLog(L"[USB自动] 未检测到 2 号虚拟副屏，跳过自动启用（避免后台弹出 UAC）。请先手动点击一次「启用虚拟副屏」。");
-            g.suppress_auto_start_until_unplug = true;
-            return;
-        }
+    if (g.auto_manage_vdd && !has_virtual) {
         uint32_t tw = 3200, th = 2136;
         TargetSizeForLayout(g.settings.layout, tw, th);
         uint32_t tfps = g.settings.fps;
         bool thdr = (g.settings.hdr.hdr_mode != static_cast<uint8_t>(proto::HdrMode::Sdr));
         g.pending_start_after_vdd = true;
+        g.pending_start_is_auto = is_auto;
         EnableWindow(g.btn_enable_vdd, FALSE);
         EnableWindow(g.btn_disable_vdd, FALSE);
-        AppendLog(L"未检测到 2 号副屏，正在自动启用虚拟副屏（如弹出 UAC 请点『是』）...");
+        AppendLog(is_auto
+            ? L"[虚拟屏] 检测到平板连接且未开启虚拟副屏，正在自动打开虚拟副屏（如弹出 UAC 请点『是』）..."
+            : L"[虚拟屏] 未检测到虚拟副屏，正在自动打开虚拟副屏（如弹出 UAC 请点『是』）...");
+        UpdateTrayTooltip(L"Virtual Display Ultra — 正在自动打开虚拟副屏...");
         std::thread([tw, th, tfps, thdr]() {
             std::wstring msg;
             bool ok = EnableVirtualDisplay(tw, th, tfps, thdr, msg);
@@ -816,6 +825,20 @@ void ApplyAutoUsbToggle(bool enable) {
     SaveSettings();
 }
 
+void ApplyAutoVddToggle(bool enable) {
+    g.auto_manage_vdd = enable;
+    UpdateVddStatusLabel();
+    SyncUiFromSettings();
+    SaveSettings();
+    AppendLog(enable
+        ? L"[虚拟屏] 已开启「连接副屏自动打开虚拟屏」：平板连接时若无虚拟屏将自动打开。"
+        : L"[虚拟屏] 已关闭「连接副屏自动打开虚拟屏」。");
+    if (enable && g.auto_start_on_usb && g.usb_device_ready && !g.session.IsRunning() && !g.pending_start_after_vdd) {
+        g.suppress_auto_start_until_unplug = false;
+        StartSession(true);
+    }
+}
+
 void ShowTrayMenu(HWND hwnd) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
@@ -824,6 +847,7 @@ void ShowTrayMenu(HWND hwnd) {
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (g.auto_start ? MF_CHECKED : 0), ID_TRAY_AUTO_START, L"开机自启动（最小化到托盘）");
     AppendMenuW(menu, MF_STRING | (g.auto_start_on_usb ? MF_CHECKED : 0), ID_TRAY_AUTO_USB, L"插上 USB 自动开启副屏");
+    AppendMenuW(menu, MF_STRING | (g.auto_manage_vdd ? MF_CHECKED : 0), ID_TRAY_AUTO_VDD, L"连接副屏自动打开虚拟屏");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"彻底退出 Virtual Display Ultra");
 
@@ -865,11 +889,11 @@ void BuildUi(HWND hwnd) {
     g.cmb_display = MakeCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 112, 182, 646, 200, ID_CMB_DISPLAY);
     g.btn_refresh_disp = MakeCtrl(L"BUTTON", L"刷新屏幕", BS_PUSHBUTTON, 770, 181, 102, 27, ID_BTN_REFRESH_DISP);
 
-    g.lbl_vdd_status = MakeCtrl(L"STATIC", L"2号副屏：检测中...", 0, 32, 220, 286, 22, 0, true);
-    g.btn_enable_vdd = MakeCtrl(L"BUTTON", L"启用虚拟副屏", BS_PUSHBUTTON, 326, 214, 112, 28, ID_BTN_ENABLE_VDD);
-    g.btn_disable_vdd = MakeCtrl(L"BUTTON", L"禁用虚拟副屏", BS_PUSHBUTTON, 446, 214, 112, 28, ID_BTN_DISABLE_VDD);
-    g.btn_open_disp_settings = MakeCtrl(L"BUTTON", L"打开 Windows 显示设置", BS_PUSHBUTTON, 566, 214, 166, 28, ID_BTN_OPEN_DISPLAY_SETTINGS);
-    g.chk_auto_vdd = MakeCtrl(L"BUTTON", L"自动启停2号屏", BS_AUTOCHECKBOX, 744, 217, 130, 24, ID_CHK_AUTO_VDD);
+    g.lbl_vdd_status = MakeCtrl(L"STATIC", L"虚拟副屏：检测中...", 0, 32, 220, 210, 22, 0, true);
+    g.btn_enable_vdd = MakeCtrl(L"BUTTON", L"启用虚拟副屏", BS_PUSHBUTTON, 248, 214, 104, 28, ID_BTN_ENABLE_VDD);
+    g.btn_disable_vdd = MakeCtrl(L"BUTTON", L"禁用虚拟副屏", BS_PUSHBUTTON, 358, 214, 104, 28, ID_BTN_DISABLE_VDD);
+    g.btn_open_disp_settings = MakeCtrl(L"BUTTON", L"打开 Windows 显示设置", BS_PUSHBUTTON, 468, 214, 164, 28, ID_BTN_OPEN_DISPLAY_SETTINGS);
+    g.chk_auto_vdd = MakeCtrl(L"BUTTON", L"连接副屏自动打开虚拟屏", BS_AUTOCHECKBOX, 642, 217, 232, 24, ID_CHK_AUTO_VDD);
 
     MakeCtrl(L"STATIC", L"显示布局：", 0, 32, 256, 80, 22);
     g.cmb_layout = MakeCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 112, 252, 210, 200, ID_CMB_LAYOUT);
@@ -1108,6 +1132,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case ID_TRAY_AUTO_USB:
             ApplyAutoUsbToggle(!g.auto_start_on_usb);
             break;
+        case ID_TRAY_AUTO_VDD:
+            ApplyAutoVddToggle(!g.auto_manage_vdd);
+            break;
         case ID_TRAY_EXIT:
             g.force_exit = true;
             DestroyWindow(hwnd);
@@ -1141,9 +1168,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             ReadSettingsFromUi();
             AppendLog(L"已保存并向平板同步 HDR 标准与激发亮度参数。");
             break;
+        case ID_CHK_AUTO_VDD:
+            ApplyAutoVddToggle(SendMessageW(g.chk_auto_vdd, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            break;
         case ID_CHK_GAME_GUARD:
         case ID_CHK_AUTO_ADB:
-        case ID_CHK_AUTO_VDD:
         case ID_CHK_FORCE_CFR:
             ReadSettingsFromUi();
             break;
@@ -1185,23 +1214,32 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         EnableWindow(g.btn_enable_vdd, TRUE);
         EnableWindow(g.btn_disable_vdd, TRUE);
         AppendLog(*p);
-        RefreshDisplays();
+        RefreshDisplays(wParam == 1);
         if (wParam == 1) {
             g.vdd_enabled_by_us = true;
             if (g.pending_start_after_vdd) {
                 g.pending_start_after_vdd = false;
+                g.pending_start_is_auto = false;
                 g.settings.allow_primary_fallback = false;
                 if (g.session.Start(g.settings)) {
                     SetWindowTextW(g.btn_start_stop, L"停止服务");
+                    UpdateTrayTooltip(L"Virtual Display Ultra — 正在连接平板...");
                 }
             }
         } else if (wParam == 2) {
             g.vdd_enabled_by_us = false;
             g.pending_start_after_vdd = false;
+            g.pending_start_is_auto = false;
         } else {
-            bool ask_fallback = g.pending_start_after_vdd;
+            bool ask_fallback = g.pending_start_after_vdd && !g.pending_start_is_auto;
+            bool was_auto = g.pending_start_is_auto;
             g.pending_start_after_vdd = false;
-            if (ask_fallback) {
+            g.pending_start_is_auto = false;
+            if (was_auto) {
+                g.suppress_auto_start_until_unplug = true;
+                UpdateTrayTooltip(L"Virtual Display Ultra — 等待 USB 接入");
+                AppendLog(L"[虚拟屏] 自动打开虚拟副屏未成功（可能取消了 UAC），本次不再重试；重新插拔平板或手动点击「启用虚拟副屏」。");
+            } else if (ask_fallback) {
                 int ans = MessageBoxW(
                     g.hwnd,
                     L"当前系统预装的旧版小黑盒虚拟屏驱动 (IddCx 1.2) 在 Windows 11 26300 上未能拉起 2 号副屏。\n\n"
