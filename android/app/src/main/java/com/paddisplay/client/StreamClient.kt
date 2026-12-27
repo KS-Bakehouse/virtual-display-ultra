@@ -12,6 +12,7 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 import kotlin.math.roundToInt
@@ -23,6 +24,7 @@ class StreamClient(
     private val onStats: (fps: Double, mbps: Double, codecLabel: String, resLabel: String, hdrLabel: String) -> Unit,
     private val onRemoteToggle: (Protocol.FeatureToggle) -> Unit,
     private val onActiveStreamFormat: (hdrMode: Int, peakNits: Int, maxFallNits: Int, sdrWhiteNits: Int) -> Unit,
+    private val onSessionConfig: (Protocol.SessionConfig) -> Unit = {},
 ) {
     data class ClientCaps(
         val width: Int,
@@ -46,6 +48,7 @@ class StreamClient(
     @Volatile private var decoder: MediaCodec? = null
     private val decoderLock = Any()
     private val sendLock = Any()
+    private val ctrlSendQueue = ArrayBlockingQueue<Pair<Byte, ByteArray>>(64)
     @Volatile private var lastAutoIdrMs = 0L
 
     @Volatile private var activeCodec = -1
@@ -68,6 +71,7 @@ class StreamClient(
 
     fun stop() {
         running.set(false)
+        ctrlSendQueue.clear()
         closeQuietly(ctrlSocket)
         closeQuietly(vidSocket)
         ctrlSocket = null
@@ -111,6 +115,19 @@ class StreamClient(
     fun sendInputMode(mode: Byte) = sendToggle(Protocol.TOGGLE_INPUT_MODE, mode)
 
     fun sendGameGuard(enabled: Boolean) = sendToggle(Protocol.TOGGLE_GAME_GUARD, if (enabled) 1 else 0)
+
+    fun sendTouchFrame(payload: ByteArray) = enqueueInput(Protocol.MSG_TOUCH_FRAME, payload)
+
+    fun sendStylusBatch(payload: ByteArray) = enqueueInput(Protocol.MSG_STYLUS_BATCH, payload)
+
+    private fun enqueueInput(msgType: Byte, payload: ByteArray) {
+        if (!running.get()) return
+        val item = msgType to payload
+        if (!ctrlSendQueue.offer(item)) {
+            ctrlSendQueue.poll()
+            ctrlSendQueue.offer(item)
+        }
+    }
 
     private fun sendToggle(
         target: Byte,
@@ -353,7 +370,19 @@ class StreamClient(
             }
 
             val codecLabel0 = codecLabelOf(cfg.codec)
+            onSessionConfig(cfg)
             onStatus("已连接 ${hostInfo?.gpuName ?: "PC"} | ${cfg.width}x${cfg.height}@${cfg.refreshHz}Hz | $codecLabel0 | ${hdrLabelOf(cfg.hdr.hdrMode)}", true)
+
+            ctrlSendQueue.clear()
+            val ctrlSendThread = thread(name = "PadDisplay-CtrlSend") {
+                try {
+                    while (running.get() && !Thread.currentThread().isInterrupted) {
+                        val item = ctrlSendQueue.take()
+                        sendControl(item.first, item.second)
+                    }
+                } catch (_: InterruptedException) {
+                }
+            }
 
             val ctrlRecvThread = thread(name = "PadDisplay-CtrlRecv") {
                 val cHdrBuf = ByteArray(Protocol.PACKET_HEADER_SIZE)
@@ -387,6 +416,7 @@ class StreamClient(
                                         sdrWhiteNits = newCfg.hdr.sdrWhiteNits,
                                     )
                                 }
+                                onSessionConfig(newCfg)
                             }
                         }
                     } catch (_: Exception) {
@@ -507,6 +537,8 @@ class StreamClient(
             running.set(false)
             drainThread.interrupt()
             ctrlRecvThread.interrupt()
+            ctrlSendThread.interrupt()
+            ctrlSendQueue.clear()
         } catch (e: Exception) {
             if (running.get()) {
                 val friendly = when (e) {

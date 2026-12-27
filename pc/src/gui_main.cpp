@@ -1452,10 +1452,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         auto* p = reinterpret_cast<StatusPayload*>(lParam);
         wchar_t buf[256]{};
         _snwprintf_s(buf, _TRUNCATE,
-            L"状态：%s | FPS: %.1f | 码率: %.1f Mbps | 编码: %.2f ms | 声音: %s | 手写笔句柄: %s",
+            L"状态：%s | FPS: %.1f | 码率: %.1f Mbps | 编码: %.2f ms | 声音: %s | 输入句柄: %s",
             p->state.c_str(), p->fps, p->mbps, p->enc_ms,
             g.settings.audio_mode == proto::AudioMode::Off ? L"关" : L"待启用",
-            g.settings.input_mode == proto::InputMode::Off ? L"未创建(非驻留)" : L"待启用");
+            g.session.IsConnected() ? g.session.InputStatusLabel().c_str() : L"未创建(非驻留)");
         SetWindowTextW(g.lbl_telemetry, buf);
         if (!g.session.IsRunning()) {
             SetWindowTextW(g.btn_start_stop, L"启动副屏服务");

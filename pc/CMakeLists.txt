@@ -10,6 +10,7 @@ add_library(paddisplay_core STATIC
     src/device_profile.cpp
     src/encoder.cpp
     src/hdr_converter.cpp
+    src/input_injector.cpp
     src/transport.cpp
     src/session.cpp
     src/vdd.cpp
@@ -25,6 +26,8 @@ target_compile_definitions(paddisplay_core PUBLIC
     NOMINMAX
     UNICODE
     _UNICODE
+    WINVER=0x0A00
+    _WIN32_WINNT=0x0A00
 )
 
 if(MSVC)
@@ -42,6 +45,7 @@ target_link_libraries(paddisplay_core PUBLIC
     winmm
     setupapi
     cfgmgr32
+    user32
 )
 
 add_executable(vdu_host src/main.cpp)

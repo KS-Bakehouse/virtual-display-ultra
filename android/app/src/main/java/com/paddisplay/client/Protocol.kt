@@ -22,6 +22,28 @@ object Protocol {
     const val MSG_HEARTBEAT: Byte = 0x05
     const val MSG_TELEMETRY_STATS: Byte = 0x06
     const val MSG_VIDEO_FRAME: Byte = 0x10
+    const val MSG_STYLUS_BATCH: Byte = 0x30
+    const val MSG_TOUCH_FRAME: Byte = 0x31
+
+    const val STYLUS_BTN_BARREL1 = 1 shl 0
+    const val STYLUS_BTN_BARREL2 = 1 shl 1
+    const val STYLUS_BTN_INVERTED_ERASER = 1 shl 2
+
+    const val STYLUS_TOOL_STYLUS: Byte = 1
+    const val STYLUS_TOOL_ERASER: Byte = 2
+
+    const val STYLUS_ACTION_HOVER_ENTER: Byte = 0
+    const val STYLUS_ACTION_HOVER_MOVE: Byte = 1
+    const val STYLUS_ACTION_HOVER_EXIT: Byte = 2
+    const val STYLUS_ACTION_DOWN: Byte = 3
+    const val STYLUS_ACTION_MOVE: Byte = 4
+    const val STYLUS_ACTION_UP: Byte = 5
+    const val STYLUS_ACTION_CANCEL: Byte = 6
+
+    const val TOUCH_ACTION_DOWN: Byte = 0
+    const val TOUCH_ACTION_MOVE: Byte = 1
+    const val TOUCH_ACTION_UP: Byte = 2
+    const val TOUCH_ACTION_CANCEL: Byte = 3
 
     const val CODEC_H264_8BIT = 0
     const val CODEC_HEVC_8BIT = 1
@@ -79,6 +101,10 @@ object Protocol {
     const val SESSION_CONFIG_SIZE = 28
     const val FEATURE_TOGGLE_SIZE = 16
     const val VIDEO_FRAME_HEADER_SIZE = 48
+    const val STYLUS_BATCH_HEADER_SIZE = 8
+    const val STYLUS_SAMPLE_SIZE = 24
+    const val TOUCH_FRAME_HEADER_SIZE = 8
+    const val TOUCH_CONTACT_SIZE = 16
 
     data class PacketHeader(
         val magic: Int,
@@ -138,6 +164,27 @@ object Protocol {
         val captureToEncodeUs: Long,
         val bitstreamSize: Int,
         val hdr10PlusMetaSize: Int,
+    )
+
+    data class StylusSampleData(
+        val deltaUs: Int,
+        val normX: Float,
+        val normY: Float,
+        val pressure16: Int,
+        val tiltXDeg: Int,
+        val tiltYDeg: Int,
+        val buttons: Int,
+        val toolType: Byte,
+        val action: Byte,
+    )
+
+    data class TouchContactData(
+        val pointerId: Int,
+        val action: Byte,
+        val normX: Float,
+        val normY: Float,
+        val pressure16: Int,
+        val majorPx: Int,
     )
 
     fun nowUs32(): Int = ((System.nanoTime() / 1000L) and 0xFFFFFFFFL).toInt()
@@ -311,5 +358,50 @@ object Protocol {
         val bsSize = buf.int
         val metaSize = buf.short.toInt() and 0xFFFF
         return VideoFrameHeader(frameId, w, h, codec, hdrMode, flags, capToEnc, bsSize, metaSize)
+    }
+
+    fun encodeStylusBatch(batchSeq: Int, samples: List<StylusSampleData>): ByteArray {
+        val count = minOf(samples.size, 64)
+        val buf = ByteBuffer.allocate(STYLUS_BATCH_HEADER_SIZE + count * STYLUS_SAMPLE_SIZE)
+            .order(ByteOrder.LITTLE_ENDIAN)
+        buf.putInt(batchSeq)
+        buf.putShort(count.toShort())
+        buf.putShort(0) // reserved
+        for (i in 0 until count) {
+            val s = samples[i]
+            buf.putInt(s.deltaUs)
+            buf.putFloat(s.normX)
+            buf.putFloat(s.normY)
+            buf.putShort(s.pressure16.coerceIn(0, 65535).toShort())
+            buf.putShort(s.tiltXDeg.coerceIn(-90, 90).toShort())
+            buf.putShort(s.tiltYDeg.coerceIn(-90, 90).toShort())
+            buf.putShort(s.buttons.toShort())
+            buf.put(s.toolType)
+            buf.put(s.action)
+            buf.putShort(0) // reserved
+        }
+        return buf.array()
+    }
+
+    fun encodeTouchFrame(seq: Int, contacts: List<TouchContactData>): ByteArray {
+        val count = minOf(contacts.size, 10)
+        val buf = ByteBuffer.allocate(TOUCH_FRAME_HEADER_SIZE + count * TOUCH_CONTACT_SIZE)
+            .order(ByteOrder.LITTLE_ENDIAN)
+        buf.putInt(seq)
+        buf.put(count.toByte())
+        buf.put(0) // reserved[0]
+        buf.put(0) // reserved[1]
+        buf.put(0) // reserved[2]
+        for (i in 0 until count) {
+            val c = contacts[i]
+            buf.putShort(c.pointerId.coerceIn(0, 65535).toShort())
+            buf.put(c.action)
+            buf.put(0) // reserved
+            buf.putFloat(c.normX)
+            buf.putFloat(c.normY)
+            buf.putShort(c.pressure16.coerceIn(0, 65535).toShort())
+            buf.putShort(c.majorPx.coerceIn(0, 65535).toShort())
+        }
+        return buf.array()
     }
 }

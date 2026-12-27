@@ -472,6 +472,10 @@ void HostSession::UpdateSettingsLive(const HostSettings& new_settings) {
         t.value_u8 = static_cast<uint8_t>(new_settings.audio_format);
         SendFeatureToggle(t);
     }
+    if (old_s.input_mode != new_settings.input_mode ||
+        old_s.game_guard_enabled != new_settings.game_guard_enabled) {
+        input_injector_.UpdateMode(new_settings.input_mode, new_settings.game_guard_enabled);
+    }
     if (old_s.input_mode != new_settings.input_mode) {
         proto::FeatureToggle t{};
         t.target = static_cast<uint8_t>(proto::ToggleTarget::InputMode);
@@ -614,7 +618,7 @@ void HostSession::WorkerMain(HostSettings settings) try {
 
     proto::HelloHost host_hello{};
     host_hello.encoder_caps_mask = proto::kCodecH264 | proto::kCodecHevc8 | proto::kCodecHevc10 | proto::kCodecAv1_10;
-    host_hello.host_caps_mask = proto::kHostCapFp16ScRgb | proto::kHostCapGameGuard;
+    host_hello.host_caps_mask = proto::kHostCapFp16ScRgb | proto::kHostCapSyntheticPen | proto::kHostCapGameGuard;
     host_hello.max_bitrate_mbps = static_cast<uint16_t>(settings.bitrate_mbps);
     host_hello.vdd_backend = static_cast<uint8_t>(proto::VddBackend::MttVdd);
     CopyAsciiString(host_hello.gpu_name, sizeof(host_hello.gpu_name), disp.adapter_name);
@@ -689,6 +693,18 @@ void HostSession::WorkerMain(HostSettings settings) try {
         return;
     }
 
+    {
+        HostSettings cur_s = CurrentSettings();
+        input_injector_.Configure(
+            cur_s.input_mode,
+            cur_s.game_guard_enabled,
+            disp,
+            target_w,
+            target_h,
+            [this](const std::wstring& m) { EmitLog(m); });
+        EmitLog(FormatW(L"[输入] 输入句柄状态：%s", input_injector_.StatusLabel().c_str()));
+    }
+
     // Dedicated high-priority async video sender thread (bounded 2-slot drop-oldest-non-IDR queue).
     std::mutex q_mtx;
     std::condition_variable q_cv;
@@ -746,6 +762,25 @@ void HostSession::WorkerMain(HostSettings settings) try {
                     std::lock_guard<std::mutex> lock(settings_mutex_);
                     settings_.fps = tog.value_u16;
                     need_reconfig_pipeline_.store(true);
+                } else if (tgt == proto::ToggleTarget::InputMode) {
+                    proto::InputMode new_mode = proto::InputMode::Off;
+                    bool gg = true;
+                    {
+                        std::lock_guard<std::mutex> lock(settings_mutex_);
+                        settings_.input_mode = static_cast<proto::InputMode>(tog.value_u8);
+                        new_mode = settings_.input_mode;
+                        gg = settings_.game_guard_enabled;
+                    }
+                    input_injector_.UpdateMode(new_mode, gg);
+                } else if (tgt == proto::ToggleTarget::GameGuard) {
+                    proto::InputMode cur_mode = proto::InputMode::Off;
+                    bool gg = (tog.value_u8 != 0);
+                    {
+                        std::lock_guard<std::mutex> lock(settings_mutex_);
+                        settings_.game_guard_enabled = gg;
+                        cur_mode = settings_.input_mode;
+                    }
+                    input_injector_.UpdateMode(cur_mode, gg);
                 }
                 std::function<void(const proto::FeatureToggle&)> fn;
                 {
@@ -753,6 +788,10 @@ void HostSession::WorkerMain(HostSettings settings) try {
                     fn = callbacks_.on_remote_toggle;
                 }
                 if (fn) fn(tog);
+            } else if (type == proto::MsgType::TouchFrame) {
+                input_injector_.HandleTouchFrame(cpayload.data(), cpayload.size());
+            } else if (type == proto::MsgType::StylusBatch) {
+                input_injector_.HandleStylusBatch(cpayload.data(), cpayload.size());
             }
         }
     });
@@ -850,6 +889,7 @@ void HostSession::WorkerMain(HostSettings settings) try {
         auto now = std::chrono::steady_clock::now();
         double dt = std::chrono::duration<double>(now - stat_start).count();
         if (dt >= 1.0) {
+            input_injector_.PollGameGuard();
             uint32_t frames = sent_frames.exchange(0, std::memory_order_relaxed);
             uint64_t bytes = sent_bytes.exchange(0, std::memory_order_relaxed);
             double fps_out = frames / dt;
@@ -879,6 +919,7 @@ void HostSession::WorkerMain(HostSettings settings) try {
     CloseAllSockets();
     if (sender_thread.joinable()) sender_thread.join();
     if (ctrl_thread.joinable()) ctrl_thread.join();
+    input_injector_.DestroyAll();
     CleanupWinsock();
     EmitStatus(L"已停止", 0, 0, 0, false);
     EmitLog(L"[服务] 会话已安全结束（无残留进程/句柄）。");
@@ -886,6 +927,7 @@ void HostSession::WorkerMain(HostSettings settings) try {
     running_.store(false);
     connected_.store(false);
     CloseAllSockets();
+    input_injector_.DestroyAll();
     CleanupWinsock();
     EmitLog(L"[错误] 会话线程异常退出：" + Utf8ToWide(e.what()));
     EmitStatus(L"已停止", 0, 0, 0, false);
@@ -893,6 +935,7 @@ void HostSession::WorkerMain(HostSettings settings) try {
     running_.store(false);
     connected_.store(false);
     CloseAllSockets();
+    input_injector_.DestroyAll();
     CleanupWinsock();
     EmitLog(L"[错误] 会话线程发生未知异常，已安全停止。");
     EmitStatus(L"已停止", 0, 0, 0, false);

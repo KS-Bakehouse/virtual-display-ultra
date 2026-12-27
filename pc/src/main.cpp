@@ -1,6 +1,7 @@
 #include "device_profile.h"
 #include "encoder.h"
 #include "hdr_converter.h"
+#include "input_injector.h"
 #include "session.h"
 
 #include <windows.h>
@@ -57,6 +58,7 @@ int main(int argc, char** argv) {
 
     bool list_only = false;
     bool test_hdr = false;
+    bool test_input = false;
     bool scan_profile = false;
     HostSettings settings;
     for (int i = 1; i < argc; ++i) {
@@ -65,6 +67,8 @@ int main(int argc, char** argv) {
             list_only = true;
         } else if (arg == "--test-hdr") {
             test_hdr = true;
+        } else if (arg == "--test-input") {
+            test_input = true;
         } else if (arg == "--scan-profile") {
             scan_profile = true;
         } else if (arg == "--output" && i + 1 < argc) {
@@ -89,6 +93,35 @@ int main(int argc, char** argv) {
     if (list_only) {
         timeEndPeriod(1);
         return displays.empty() ? 1 : 0;
+    }
+
+    if (test_input) {
+        if (displays.empty()) {
+            std::printf("[TestInput] FAILED: no displays found\n");
+            timeEndPeriod(1);
+            return 1;
+        }
+        InputInjector injector;
+        const DisplayInfo& d = displays.back();
+        injector.Configure(
+            proto::InputMode::StylusAndTouch,
+            false,
+            d,
+            d.width,
+            d.height,
+            PrintLineUtf8);
+        const bool created_ok = (injector.State() == InputRuntimeState::Active);
+        std::printf("[TestInput] After Configure(StylusAndTouch): state=%d label=%s\n",
+            static_cast<int>(injector.State()),
+            WideToUtf8(injector.StatusLabel()).c_str());
+        injector.DestroyAll();
+        const bool destroyed_ok = (injector.State() == InputRuntimeState::Off);
+        std::printf("[TestInput] After DestroyAll(): state=%d label=%s\n",
+            static_cast<int>(injector.State()),
+            WideToUtf8(injector.StatusLabel()).c_str());
+        std::fflush(stdout);
+        timeEndPeriod(1);
+        return (created_ok && destroyed_ok) ? 0 : 1;
     }
 
     if (scan_profile) {

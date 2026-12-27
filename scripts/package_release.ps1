@@ -1,6 +1,6 @@
 # Virtual Display Ultra Release Packager (PowerShell 5.1)
 param(
-    [string]$Version = "v0.5.2"
+    [string]$Version = "v0.5.3"
 )
 
 $ErrorActionPreference = "Stop"

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "capture.h"
+#include "input_injector.h"
 #include "wire_protocol.h"
 
 #include <atomic>
@@ -62,6 +63,7 @@ public:
     void UpdateSettingsLive(const HostSettings& new_settings);
 
     HostSettings CurrentSettings() const;
+    std::wstring InputStatusLabel() const { return input_injector_.StatusLabel(); }
 
 private:
     void WorkerMain(HostSettings settings);
@@ -86,6 +88,7 @@ private:
     uintptr_t ctrl_sock_ = ~uintptr_t(0);
     uintptr_t vid_sock_ = ~uintptr_t(0);
 
+    InputInjector input_injector_;
     std::thread worker_;
 };
 

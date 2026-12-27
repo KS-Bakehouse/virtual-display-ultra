@@ -14,12 +14,17 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.os.SystemClock
 import java.io.File
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
+import kotlin.math.cos
+import kotlin.math.roundToInt
+import kotlin.math.sin
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
@@ -55,6 +60,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var pendingAutoConnect = false
     private var autoConnectRetriesLeft = 0
     private val uiHandler = Handler(Looper.getMainLooper())
+    private var syncingUi = false
+    private var touchSeq = 0
+    private var stylusSeq = 0
+    private var stylusHoveringOrDown = false
+    private var lastStylusEventMs = 0L
+    private var hadActiveFingers = false
+    private var maxFingersInGesture = 0
+    private var threeFingerDownMs = 0L
+    private var singleTapDownX = 0f
+    private var singleTapDownY = 0f
 
     // Views
     private lateinit var rootLayout: FrameLayout
@@ -100,11 +115,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
         surfaceView = SurfaceView(this).apply {
             holder.addCallback(this@MainActivity)
-            setOnClickListener {
-                if (controlOverlay.visibility == View.GONE) {
-                    floatingPill.visibility = if (floatingPill.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-                }
-            }
+            setOnTouchListener { v, ev -> handleSurfaceTouch(v, ev) }
+            setOnHoverListener { v, ev -> handleSurfaceHover(v, ev) }
         }
         rootLayout.addView(surfaceView, matchParent())
 
@@ -180,9 +192,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             onStats = { fps, mbps, codec, res, hdrLabel ->
                 runOnUiThread {
                     val audioLbl = if (audioMode == Protocol.AUDIO_OFF) "关" else "开"
-                    val penLbl = if (inputMode == Protocol.INPUT_OFF) "关" else "开"
+                    val penLbl = when (inputMode) {
+                        Protocol.INPUT_STYLUS_ONLY -> "手写笔"
+                        Protocol.INPUT_TOUCH_ONLY -> "触控"
+                        Protocol.INPUT_STYLUS_AND_TOUCH -> "笔+触控"
+                        else -> "关"
+                    }
                     telemetryText.text = String.format(
-                        "%s | %s | %s\nFPS: %.1f  •  码率: %.1f Mbps\n声音: %s  •  手写笔: %s",
+                        "%s | %s | %s\nFPS: %.1f  •  码率: %.1f Mbps\n声音: %s  •  输入: %s",
                         res, codec, hdrLabel, fps, mbps, audioLbl, penLbl,
                     )
                     floatingPill.text = String.format("%.0f fps • %.0fM • %s • 设置", fps, mbps, hdrLabel)
@@ -202,6 +219,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                     }
                     applyDisplayWindowSettings()
                 }
+            },
+            onSessionConfig = { cfg ->
+                runOnUiThread { applySessionConfig(cfg) }
             },
         )
     }
@@ -269,7 +289,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
 
         val note = TextView(this).apply {
-            text = "提示：点击画面任意处可显示/隐藏右上角浮球；音频与手写笔默认均关闭，不占用后台资源。"
+            text = "提示：输入关闭时点击画面切换浮球；触控/手写笔开启时，三指轻点可显示或隐藏右上角浮球。"
             textSize = 11f
             setTextColor(Color.parseColor("#6E7681"))
             setPadding(0, dp(14), 0, 0)
@@ -419,6 +439,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             isChecked = gameGuardEnabled
             setPadding(0, dp(10), 0, 0)
             setOnCheckedChangeListener { _, checked ->
+                if (syncingUi) return@setOnCheckedChangeListener
                 gameGuardEnabled = checked
                 savePrefs()
                 client?.sendGameGuard(checked)
@@ -488,9 +509,283 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private fun setInputMode(mode: Byte) {
         inputMode = mode
+        if (mode == Protocol.INPUT_OFF) {
+            stylusHoveringOrDown = false
+            hadActiveFingers = false
+        }
         savePrefs()
         syncAllButtons()
+        updatePillStyle()
         client?.sendInputMode(mode)
+    }
+
+    private fun applySessionConfig(cfg: Protocol.SessionConfig) {
+        syncingUi = true
+        try {
+            layoutMode = cfg.layoutMode.toByte()
+            audioMode = cfg.audioMode.toByte()
+            audioFormat = cfg.audioFormat.toByte()
+            inputMode = cfg.inputMode.toByte()
+            gameGuardEnabled = cfg.gameGuardEnabled
+            if (::gameGuardSwitch.isInitialized) {
+                gameGuardSwitch.isChecked = gameGuardEnabled
+            }
+            if (cfg.refreshHz > 0) targetHz = cfg.refreshHz
+            applySurfacePadding()
+            syncAllButtons()
+            updatePillStyle()
+            savePrefs()
+        } finally {
+            syncingUi = false
+        }
+    }
+
+    private fun updatePillStyle() {
+        if (!::floatingPill.isInitialized) return
+        floatingPill.alpha = if (inputMode != Protocol.INPUT_OFF) 0.65f else 1.0f
+    }
+
+    private fun handleSurfaceHover(v: View, ev: MotionEvent): Boolean {
+        if (controlOverlay.visibility == View.VISIBLE || !isConnected) return false
+        if (inputMode != Protocol.INPUT_STYLUS_ONLY && inputMode != Protocol.INPUT_STYLUS_AND_TOUCH) {
+            return false
+        }
+        val tool = ev.getToolType(0)
+        if (tool != MotionEvent.TOOL_TYPE_STYLUS && tool != MotionEvent.TOOL_TYPE_ERASER) {
+            return false
+        }
+        val act = when (ev.actionMasked) {
+            MotionEvent.ACTION_HOVER_ENTER -> {
+                stylusHoveringOrDown = true
+                lastStylusEventMs = SystemClock.uptimeMillis()
+                Protocol.STYLUS_ACTION_HOVER_ENTER
+            }
+            MotionEvent.ACTION_HOVER_MOVE -> {
+                stylusHoveringOrDown = true
+                lastStylusEventMs = SystemClock.uptimeMillis()
+                Protocol.STYLUS_ACTION_HOVER_MOVE
+            }
+            MotionEvent.ACTION_HOVER_EXIT -> {
+                stylusHoveringOrDown = false
+                lastStylusEventMs = SystemClock.uptimeMillis()
+                Protocol.STYLUS_ACTION_HOVER_EXIT
+            }
+            else -> return false
+        }
+        sendStylusMotion(v, ev, act, includeHistory = (act == Protocol.STYLUS_ACTION_HOVER_MOVE))
+        return true
+    }
+
+    private fun handleSurfaceTouch(v: View, ev: MotionEvent): Boolean {
+        if (controlOverlay.visibility == View.VISIBLE) return false
+
+        if (!isConnected || inputMode == Protocol.INPUT_OFF) {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    singleTapDownX = ev.x
+                    singleTapDownY = ev.y
+                }
+                MotionEvent.ACTION_UP -> {
+                    val dx = ev.x - singleTapDownX
+                    val dy = ev.y - singleTapDownY
+                    if (dx * dx + dy * dy < dp(24) * dp(24).toFloat()) {
+                        floatingPill.visibility =
+                            if (floatingPill.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+                    }
+                }
+            }
+            return true
+        }
+
+        val actionMasked = ev.actionMasked
+        val actionIndex = ev.actionIndex
+        val primaryTool = ev.getToolType(actionIndex)
+
+        // Stylus path (Focus Pen / USI / EMR)
+        if (primaryTool == MotionEvent.TOOL_TYPE_STYLUS || primaryTool == MotionEvent.TOOL_TYPE_ERASER) {
+            lastStylusEventMs = SystemClock.uptimeMillis()
+            val sAct = when (actionMasked) {
+                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                    stylusHoveringOrDown = true
+                    Protocol.STYLUS_ACTION_DOWN
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    stylusHoveringOrDown = true
+                    Protocol.STYLUS_ACTION_MOVE
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                    stylusHoveringOrDown = true
+                    Protocol.STYLUS_ACTION_UP
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    stylusHoveringOrDown = false
+                    Protocol.STYLUS_ACTION_CANCEL
+                }
+                else -> return true
+            }
+            if (inputMode == Protocol.INPUT_STYLUS_ONLY || inputMode == Protocol.INPUT_STYLUS_AND_TOUCH) {
+                if (hadActiveFingers) {
+                    sendCancelAllTouches()
+                }
+                sendStylusMotion(v, ev, sAct, includeHistory = (sAct == Protocol.STYLUS_ACTION_MOVE))
+            }
+            return true
+        }
+
+        // 3-finger quick tap toggles floating HUD pill when input is active
+        if (actionMasked == MotionEvent.ACTION_DOWN) {
+            maxFingersInGesture = 1
+            threeFingerDownMs = 0L
+        } else if (actionMasked == MotionEvent.ACTION_POINTER_DOWN) {
+            maxFingersInGesture = maxOf(maxFingersInGesture, ev.pointerCount)
+            if (ev.pointerCount == 3) {
+                threeFingerDownMs = SystemClock.uptimeMillis()
+            }
+        } else if (actionMasked == MotionEvent.ACTION_UP && maxFingersInGesture == 3 && threeFingerDownMs > 0L) {
+            val dt = SystemClock.uptimeMillis() - threeFingerDownMs
+            threeFingerDownMs = 0L
+            maxFingersInGesture = 0
+            if (dt < 450L) {
+                floatingPill.visibility =
+                    if (floatingPill.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+            }
+        }
+
+        if (inputMode == Protocol.INPUT_STYLUS_ONLY) {
+            return true
+        }
+
+        // Palm rejection when stylus is active in Stylus+Touch mode
+        if (inputMode == Protocol.INPUT_STYLUS_AND_TOUCH) {
+            val sincePen = SystemClock.uptimeMillis() - lastStylusEventMs
+            if (stylusHoveringOrDown || sincePen < 150L) {
+                if (hadActiveFingers) {
+                    sendCancelAllTouches()
+                }
+                return true
+            }
+        }
+
+        val vw = v.width.coerceAtLeast(1).toFloat()
+        val vh = v.height.coerceAtLeast(1).toFloat()
+        val count = minOf(ev.pointerCount, 10)
+        val contacts = ArrayList<Protocol.TouchContactData>(count)
+        for (i in 0 until count) {
+            val tool = ev.getToolType(i)
+            if (tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER) continue
+            val act = when (actionMasked) {
+                MotionEvent.ACTION_DOWN -> Protocol.TOUCH_ACTION_DOWN
+                MotionEvent.ACTION_POINTER_DOWN ->
+                    if (i == actionIndex) Protocol.TOUCH_ACTION_DOWN else Protocol.TOUCH_ACTION_MOVE
+                MotionEvent.ACTION_UP -> Protocol.TOUCH_ACTION_UP
+                MotionEvent.ACTION_POINTER_UP ->
+                    if (i == actionIndex) Protocol.TOUCH_ACTION_UP else Protocol.TOUCH_ACTION_MOVE
+                MotionEvent.ACTION_CANCEL -> Protocol.TOUCH_ACTION_CANCEL
+                else -> Protocol.TOUCH_ACTION_MOVE
+            }
+            val nx = (ev.getX(i) / vw).coerceIn(0f, 1f)
+            val ny = (ev.getY(i) / vh).coerceIn(0f, 1f)
+            val p16 = (ev.getPressure(i).coerceIn(0f, 1f) * 65535f).roundToInt()
+            val maj = ev.getTouchMajor(i).roundToInt().coerceIn(4, 80)
+            contacts.add(
+                Protocol.TouchContactData(
+                    pointerId = ev.getPointerId(i) and 0xFFFF,
+                    action = act,
+                    normX = nx,
+                    normY = ny,
+                    pressure16 = p16,
+                    majorPx = maj,
+                )
+            )
+        }
+        if (contacts.isNotEmpty()) {
+            val hasDownOrMove = contacts.any {
+                it.action == Protocol.TOUCH_ACTION_DOWN || it.action == Protocol.TOUCH_ACTION_MOVE
+            }
+            hadActiveFingers = hasDownOrMove
+            val seq = ++touchSeq
+            client?.sendTouchFrame(Protocol.encodeTouchFrame(seq, contacts))
+        }
+        return true
+    }
+
+    private fun sendCancelAllTouches() {
+        hadActiveFingers = false
+        val seq = ++touchSeq
+        client?.sendTouchFrame(Protocol.encodeTouchFrame(seq, emptyList()))
+    }
+
+    private fun sendStylusMotion(v: View, ev: MotionEvent, action: Byte, includeHistory: Boolean) {
+        val vw = v.width.coerceAtLeast(1).toFloat()
+        val vh = v.height.coerceAtLeast(1).toFloat()
+        val idx = if (ev.actionMasked == MotionEvent.ACTION_POINTER_DOWN || ev.actionMasked == MotionEvent.ACTION_POINTER_UP) {
+            ev.actionIndex
+        } else {
+            0
+        }
+        val toolType = if (ev.getToolType(idx) == MotionEvent.TOOL_TYPE_ERASER) {
+            Protocol.STYLUS_TOOL_ERASER
+        } else {
+            Protocol.STYLUS_TOOL_STYLUS
+        }
+        var buttons = 0
+        if ((ev.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0) {
+            buttons = buttons or Protocol.STYLUS_BTN_BARREL1
+        }
+        if ((ev.buttonState and MotionEvent.BUTTON_STYLUS_SECONDARY) != 0) {
+            buttons = buttons or Protocol.STYLUS_BTN_BARREL2
+        }
+        if (toolType == Protocol.STYLUS_TOOL_ERASER) {
+            buttons = buttons or Protocol.STYLUS_BTN_INVERTED_ERASER
+        }
+
+        val samples = ArrayList<Protocol.StylusSampleData>(ev.historySize + 1)
+        val baseTimeMs = ev.eventTime
+
+        fun addSample(x: Float, y: Float, pressure: Float, tiltRad: Float, orientRad: Float, deltaUs: Int) {
+            val tiltDeg = Math.toDegrees(tiltRad.toDouble())
+            val tx = (sin(orientRad.toDouble()) * tiltDeg).roundToInt().coerceIn(-90, 90)
+            val ty = (-cos(orientRad.toDouble()) * tiltDeg).roundToInt().coerceIn(-90, 90)
+            val p16 = (pressure.coerceIn(0f, 1f) * 65535f).roundToInt()
+            samples.add(
+                Protocol.StylusSampleData(
+                    deltaUs = deltaUs.coerceAtLeast(0),
+                    normX = (x / vw).coerceIn(0f, 1f),
+                    normY = (y / vh).coerceIn(0f, 1f),
+                    pressure16 = p16,
+                    tiltXDeg = tx,
+                    tiltYDeg = ty,
+                    buttons = buttons,
+                    toolType = toolType,
+                    action = action,
+                )
+            )
+        }
+
+        if (includeHistory) {
+            for (h in 0 until ev.historySize) {
+                val deltaUs = ((ev.getHistoricalEventTime(h) - baseTimeMs).coerceAtLeast(0L) * 1000L).toInt()
+                addSample(
+                    ev.getHistoricalX(idx, h),
+                    ev.getHistoricalY(idx, h),
+                    ev.getHistoricalPressure(idx, h),
+                    ev.getHistoricalAxisValue(MotionEvent.AXIS_TILT, idx, h),
+                    ev.getHistoricalAxisValue(MotionEvent.AXIS_ORIENTATION, idx, h),
+                    deltaUs,
+                )
+            }
+        }
+        addSample(
+            ev.getX(idx),
+            ev.getY(idx),
+            ev.getPressure(idx),
+            ev.getAxisValue(MotionEvent.AXIS_TILT, idx),
+            ev.getAxisValue(MotionEvent.AXIS_ORIENTATION, idx),
+            0,
+        )
+
+        val seq = ++stylusSeq
+        client?.sendStylusBatch(Protocol.encodeStylusBatch(seq, samples))
     }
 
     private fun applyRemoteToggle(tog: Protocol.FeatureToggle) {
@@ -518,10 +813,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             }
             Protocol.TOGGLE_AUDIO_MODE -> audioMode = tog.valueU8.toByte()
             Protocol.TOGGLE_AUDIO_FORMAT -> audioFormat = tog.valueU8.toByte()
-            Protocol.TOGGLE_INPUT_MODE -> inputMode = tog.valueU8.toByte()
+            Protocol.TOGGLE_INPUT_MODE -> {
+                inputMode = tog.valueU8.toByte()
+                updatePillStyle()
+            }
             Protocol.TOGGLE_GAME_GUARD -> {
-                gameGuardEnabled = tog.valueU8 != 0
-                gameGuardSwitch.isChecked = gameGuardEnabled
+                syncingUi = true
+                try {
+                    gameGuardEnabled = tog.valueU8 != 0
+                    gameGuardSwitch.isChecked = gameGuardEnabled
+                } finally {
+                    syncingUi = false
+                }
             }
         }
         savePrefs()

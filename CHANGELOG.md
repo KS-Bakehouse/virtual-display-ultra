@@ -2,6 +2,17 @@
 
 All notable changes to **Virtual Display Ultra** are documented in this file.
 
+## [v0.5.3] - 2026-12-27
+
+### Added
+- **Phase 3 On-Demand Multi-Touch & Stylus Input** (`input_injector.{h,cpp}`, `Protocol.kt`, `StreamClient.kt`, `MainActivity.kt`):
+  - Strictly non-resident Win32 synthetic pointer injection (`CreateSyntheticPointerDevice` for up to 10-finger `PT_TOUCH` and pressure/tilt/hover `PT_PEN`): handles are only created when enabled and immediately destroyed when turned off, paused by Game Guard, or disconnected.
+  - Inverse aspect-ratio coordinate mapping aligned with `hdr_converter.cpp`, strictly clamped to the secondary display rectangle so touch/pen input never leaks onto the primary monitor.
+  - Android multi-touch (`TouchFrame` `0x31`) and stylus (`StylusBatch` `0x30`, including `historySize` 240Hz sampling, pressure, tilt X/Y, hover, barrel buttons, eraser) over a dedicated bounded control send queue (`PadDisplay-CtrlSend`) with automatic palm rejection in `笔+触控` mode.
+  - Anti-cheat Game Guard automatically destroys all synthetic pointer handles while a fullscreen app/game is focused on the primary monitor.
+  - PC → Android initial `SessionConfig` sync so existing PC `[Input] Mode` settings take effect immediately on connect; 3-finger quick tap toggles the floating HUD pill when touch/stylus is active.
+- **CLI self-test** (`vdu_host.exe --test-input`): verifies `PT_TOUCH` and `PT_PEN` handle creation and clean teardown.
+
 ## [v0.5.2] - 2026-12-26
 
 ### Fixed

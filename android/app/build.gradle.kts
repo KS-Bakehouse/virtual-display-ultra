@@ -39,8 +39,8 @@ android {
         applicationId = "com.paddisplay.client"
         minSdk = 31
         targetSdk = 34
-        versionCode = 7
-        versionName = "0.5.2-ultra"
+        versionCode = 8
+        versionName = "0.5.3-ultra"
     }
 
     signingConfigs {
