@@ -252,13 +252,19 @@ bool SetupAdbReverse(std::wstring& out_log) {
         return false;
     }
     unsigned long ec1 = 0, ec2 = 0;
-    std::wstring r1 = RunProcessCapture(
-        FormatW(L"\"%s\" reverse tcp:%u tcp:%u", adb.c_str(), proto::kDefaultControlPort, proto::kDefaultControlPort), ec1);
-    std::wstring r2 = RunProcessCapture(
-        FormatW(L"\"%s\" reverse tcp:%u tcp:%u", adb.c_str(), proto::kDefaultVideoPort, proto::kDefaultVideoPort), ec2);
-    if (ec1 == 0 && ec2 == 0) {
-        out_log = FormatW(L"ADB 端口转发就绪：%u (控制) / %u (视频)", proto::kDefaultControlPort, proto::kDefaultVideoPort);
-        return true;
+    std::wstring r1, r2;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (attempt > 0) {
+            Sleep(500);
+        }
+        r1 = RunProcessCapture(
+            FormatW(L"\"%s\" reverse tcp:%u tcp:%u", adb.c_str(), proto::kDefaultControlPort, proto::kDefaultControlPort), ec1);
+        r2 = RunProcessCapture(
+            FormatW(L"\"%s\" reverse tcp:%u tcp:%u", adb.c_str(), proto::kDefaultVideoPort, proto::kDefaultVideoPort), ec2);
+        if (ec1 == 0 && ec2 == 0) {
+            out_log = FormatW(L"ADB 端口转发就绪：%u (控制) / %u (视频)", proto::kDefaultControlPort, proto::kDefaultVideoPort);
+            return true;
+        }
     }
     out_log = FormatW(L"ADB 端口转发失败 (ec=%lu/%lu)：%s %s", ec1, ec2, r1.c_str(), r2.c_str());
     return false;

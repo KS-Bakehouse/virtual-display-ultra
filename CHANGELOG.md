@@ -13,6 +13,12 @@ All notable changes to **Virtual Display Ultra** are documented in this file.
   - PC → Android initial `SessionConfig` sync so existing PC `[Input] Mode` settings take effect immediately on connect; 3-finger quick tap toggles the floating HUD pill when touch/stylus is active.
 - **CLI self-test** (`vdu_host.exe --test-input`): verifies `PT_TOUCH` and `PT_PEN` handle creation and clean teardown.
 
+### Fixed
+- **Unexpected ADB disconnect self-healing & socket timeout hardening** (`transport.cpp`, `session.cpp`, `gui_main.cpp`):
+  - Added 3-second `SO_SNDTIMEO` and `SO_KEEPALIVE` on accepted TCP sockets so `sender_thread` cannot hang indefinitely if `adb.exe` stalls mid-stream.
+  - Added automatic retry (with `500 ms` delay) in `SetupAdbReverse()` when re-establishing `27190/27191` right after an ADB daemon restart.
+  - Added automatic disconnect recovery in `gui_main.cpp` (up to 5 attempts with `1.2s`/`2.5s` backoff) when an active session drops unexpectedly while USB stays connected.
+
 ## [v0.5.2] - 2026-12-26
 
 ### Fixed

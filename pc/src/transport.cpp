@@ -52,6 +52,10 @@ SOCKET AcceptClient(SOCKET listen_sock, int send_buf_bytes) {
     if (send_buf_bytes > 0) {
         setsockopt(c, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&send_buf_bytes), sizeof(send_buf_bytes));
     }
+    DWORD snd_timeout_ms = 3000;
+    setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&snd_timeout_ms), sizeof(snd_timeout_ms));
+    int keepalive = 1;
+    setsockopt(c, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&keepalive), sizeof(keepalive));
     return c;
 }
 

@@ -39,6 +39,7 @@ constexpr UINT WM_APP_PROFILE_SCANNED = WM_APP + 8;
 
 constexpr UINT kTrayIconId = 1;
 constexpr int kHotkeyRecallWindows = 1;
+constexpr UINT_PTR kTimerAutoReconnect = 101;
 constexpr GUID kUsbDeviceInterfaceGuid = {
     0xA5DCBF10, 0x6530, 0x11D2, { 0x90, 0x1F, 0x00, 0xC0, 0x4F, 0xB9, 0x51, 0xED }
 };
@@ -143,6 +144,9 @@ struct AppState {
     bool tray_balloon_shown = false;
     bool usb_device_ready = false;
     bool suppress_auto_start_until_unplug = false;
+    bool session_was_connected = false;
+    bool manual_stop_requested = false;
+    int reconnect_attempts = 0;
     HDEVNOTIFY dev_notify = nullptr;
 
     std::atomic<bool> usb_watch_stop{ false };
@@ -965,6 +969,12 @@ void CheckTabletAsync() {
 
 void StartSession(bool is_auto) {
     if (g.session.IsRunning() || g.pending_start_after_vdd) return;
+    KillTimer(g.hwnd, kTimerAutoReconnect);
+    g.manual_stop_requested = false;
+    g.session_was_connected = false;
+    if (!is_auto) {
+        g.reconnect_attempts = 0;
+    }
     ReadSettingsFromUi();
     RefreshDisplays();
     bool has_virtual = false;
@@ -1001,7 +1011,11 @@ void StartSession(bool is_auto) {
 }
 
 void StopSession(bool manual_stop) {
+    KillTimer(g.hwnd, kTimerAutoReconnect);
+    g.session_was_connected = false;
     if (manual_stop) {
+        g.manual_stop_requested = true;
+        g.reconnect_attempts = 0;
         g.suppress_auto_start_until_unplug = true;
     }
     if (g.session.IsRunning()) {
@@ -1457,12 +1471,44 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g.settings.audio_mode == proto::AudioMode::Off ? L"关" : L"待启用",
             g.session.IsConnected() ? g.session.InputStatusLabel().c_str() : L"未创建(非驻留)");
         SetWindowTextW(g.lbl_telemetry, buf);
-        if (!g.session.IsRunning()) {
+        if (p->connected) {
+            g.session_was_connected = true;
+            g.reconnect_attempts = 0;
+            KillTimer(hwnd, kTimerAutoReconnect);
+            UpdateTrayTooltip(L"Virtual Display Ultra — 已连接平板");
+        } else if (!g.session.IsRunning()) {
             SetWindowTextW(g.btn_start_stop, L"启动副屏服务");
+            if (g.session_was_connected && !g.manual_stop_requested && !g.force_exit &&
+                !g.is_shutdown && !g.suppress_auto_start_until_unplug &&
+                g.auto_start_on_usb && g.usb_device_ready) {
+                g.session_was_connected = false;
+                if (g.reconnect_attempts < 5) {
+                    ++g.reconnect_attempts;
+                    UINT delay_ms = (g.reconnect_attempts == 1) ? 1200u : 2500u;
+                    AppendLog(L"[自愈] 检测到串流意外中断（如 ADB 隧道重启），正在自动重建隧道并重连（第 " +
+                        std::to_wstring(g.reconnect_attempts) + L"/5 次）...");
+                    UpdateTrayTooltip(L"Virtual Display Ultra — 正在自动恢复连接...");
+                    SetTimer(hwnd, kTimerAutoReconnect, delay_ms, nullptr);
+                } else {
+                    AppendLog(L"[自愈] 连续自动恢复 5 次未成功，已暂停自动重连；请检查 USB 连接或手动点击「启动副屏服务」。");
+                }
+            }
         }
         delete p;
         return 0;
     }
+
+    case WM_TIMER:
+        if (wParam == kTimerAutoReconnect) {
+            KillTimer(hwnd, kTimerAutoReconnect);
+            if (!g.session.IsRunning() && !g.pending_start_after_vdd &&
+                !g.manual_stop_requested && !g.force_exit && !g.is_shutdown &&
+                !g.suppress_auto_start_until_unplug && g.auto_start_on_usb) {
+                StartSession(true);
+            }
+            return 0;
+        }
+        break;
 
     case WM_HOTKEY:
         if (wParam == kHotkeyRecallWindows) {
@@ -1584,6 +1630,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         delete p;
 
         if (state == TabletUsbState::Disconnected) {
+            KillTimer(hwnd, kTimerAutoReconnect);
+            g.session_was_connected = false;
+            g.reconnect_attempts = 0;
             bool was_ready = g.usb_device_ready;
             bool was_running = g.session.IsRunning();
             g.usb_device_ready = false;
@@ -1643,12 +1692,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
 
     case WM_ENDSESSION:
+        g.manual_stop_requested = true;
+        KillTimer(hwnd, kTimerAutoReconnect);
         g.is_shutdown = true;
         g.force_exit = true;
         DestroyWindow(hwnd);
         return 0;
 
     case WM_DESTROY:
+        g.manual_stop_requested = true;
+        KillTimer(hwnd, kTimerAutoReconnect);
         UnregisterHotKey(hwnd, kHotkeyRecallWindows);
         StopUsbWatcher();
         if (g.dev_notify) {
