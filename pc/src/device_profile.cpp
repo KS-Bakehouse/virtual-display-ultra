@@ -192,27 +192,10 @@ std::wstring ProfilesIniPath() {
 }
 
 std::wstring GetConnectedAdbSerial() {
-    std::wstring adb = FindAdbPath();
-    if (adb.empty()) return L"";
-    unsigned long ec = 0;
-    std::wstring out = RunProcessCapture(L"\"" + adb + L"\" devices", ec);
-    if (ec != 0) return L"";
-
-    size_t pos = 0;
-    while (pos < out.size()) {
-        size_t nl = out.find(L'\n', pos);
-        std::wstring line = (nl == std::wstring::npos) ? out.substr(pos) : out.substr(pos, nl - pos);
-        line = Trim(line);
-        size_t tab = line.find(L'\t');
-        if (tab != std::wstring::npos) {
-            std::wstring serial = Trim(line.substr(0, tab));
-            std::wstring state = Trim(line.substr(tab + 1));
-            if (state == L"device" && !serial.empty()) {
-                return serial;
-            }
-        }
-        if (nl == std::wstring::npos) break;
-        pos = nl + 1;
+    std::wstring desc;
+    std::wstring serial;
+    if (ProbeTabletUsbState(desc, &serial) == TabletUsbState::Ready) {
+        return serial;
     }
     return L"";
 }
@@ -300,16 +283,16 @@ UsbLinkTier ProbeUsbLinkTierForSerial(const std::wstring& serial, std::wstring& 
     return tier;
 }
 
-bool ScanConnectedDeviceProfile(DeviceProfile& out_profile, std::wstring& out_log) {
+bool ScanConnectedDeviceProfile(DeviceProfile& out_profile, std::wstring& out_log, const std::wstring& preferred_serial) {
     std::wstring adb = FindAdbPath();
     if (adb.empty()) {
         out_log = L"未找到 adb.exe，无法扫描设备性能。";
         return false;
     }
 
-    std::wstring serial = GetConnectedAdbSerial();
+    std::wstring serial = preferred_serial.empty() ? GetConnectedAdbSerial() : preferred_serial;
     if (serial.empty()) {
-        out_log = L"未检测到已授权连接的 Android 设备。";
+        out_log = L"未检测到已安装副屏客户端的 Android 设备。";
         return false;
     }
 

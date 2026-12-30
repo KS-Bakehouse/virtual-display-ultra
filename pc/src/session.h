@@ -35,6 +35,7 @@ struct HostSettings {
     bool auto_adb_reverse = true;
     bool force_cfr = true;              // Default ON: locked constant 120fps
     bool allow_primary_fallback = false; // Strict secondary-only default!
+    std::wstring target_adb_serial;      // Verified ADB serial with com.paddisplay.client installed
 };
 
 struct SessionCallbacks {
@@ -101,11 +102,13 @@ enum class TabletUsbState {
 // ADB helper utilities (hidden CreateProcessW, zero console flash)
 std::wstring FindAdbPath();
 std::wstring RunProcessCapture(const std::wstring& cmdline, unsigned long& out_exit_code);
-TabletUsbState ProbeTabletUsbState(std::wstring& out_desc);
+void InvalidateAdbClientCache();
+bool HasVirtualDisplayClientInstalled(const std::wstring& serial, bool force_refresh = false);
+TabletUsbState ProbeTabletUsbState(std::wstring& out_desc, std::wstring* out_serial = nullptr);
 std::wstring QueryConnectedTablet();
-bool SetupAdbReverse(std::wstring& out_log);
-bool LaunchTabletClientAutoConnect(std::wstring& out_log);
-bool InstallOrPushApk(const std::wstring& apk_path, std::wstring& out_message);
+bool SetupAdbReverse(std::wstring& out_log, const std::wstring& serial = L"");
+bool LaunchTabletClientAutoConnect(std::wstring& out_log, const std::wstring& serial = L"");
+bool InstallOrPushApk(const std::wstring& apk_path, std::wstring& out_message, const std::wstring& preferred_serial = L"");
 
 std::wstring Utf8ToWide(const std::string& utf8);
 std::string WideToUtf8(const std::wstring& wide);

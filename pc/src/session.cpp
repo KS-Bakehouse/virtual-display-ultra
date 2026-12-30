@@ -11,6 +11,8 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace paddisplay::host {
@@ -200,7 +202,45 @@ std::wstring RunProcessCapture(const std::wstring& cmdline, unsigned long& out_e
     return Utf8ToWide(output);
 }
 
-TabletUsbState ProbeTabletUsbState(std::wstring& out_desc) {
+std::mutex g_adb_cache_mtx;
+std::unordered_map<std::wstring, bool> g_adb_client_cache;
+
+std::wstring AdbPrefix(const std::wstring& adb, const std::wstring& serial) {
+    if (serial.empty()) {
+        return L"\"" + adb + L"\"";
+    }
+    return L"\"" + adb + L"\" -s \"" + serial + L"\"";
+}
+
+void InvalidateAdbClientCache() {
+    std::lock_guard<std::mutex> lock(g_adb_cache_mtx);
+    g_adb_client_cache.clear();
+}
+
+bool HasVirtualDisplayClientInstalled(const std::wstring& serial, bool force_refresh) {
+    if (serial.empty()) return false;
+    if (!force_refresh) {
+        std::lock_guard<std::mutex> lock(g_adb_cache_mtx);
+        auto it = g_adb_client_cache.find(serial);
+        if (it != g_adb_client_cache.end()) {
+            return it->second;
+        }
+    }
+    std::wstring adb = FindAdbPath();
+    if (adb.empty()) return false;
+    unsigned long ec = 0;
+    std::wstring out = RunProcessCapture(
+        AdbPrefix(adb, serial) + L" shell pm path com.paddisplay.client", ec);
+    const bool installed = (ec == 0 && out.find(L"package:") != std::wstring::npos);
+    {
+        std::lock_guard<std::mutex> lock(g_adb_cache_mtx);
+        g_adb_client_cache[serial] = installed;
+    }
+    return installed;
+}
+
+TabletUsbState ProbeTabletUsbState(std::wstring& out_desc, std::wstring* out_serial) {
+    if (out_serial) out_serial->clear();
     std::wstring adb = FindAdbPath();
     if (adb.empty()) {
         out_desc = L"未找到 adb.exe";
@@ -213,29 +253,65 @@ TabletUsbState ProbeTabletUsbState(std::wstring& out_desc) {
         return TabletUsbState::Disconnected;
     }
 
+    std::vector<std::pair<std::wstring, std::wstring>> ready_devices;
+    std::unordered_set<std::wstring> present_serials;
+    bool has_unauthorized = false;
+
     size_t pos = 0;
     while (pos < out.size()) {
         size_t nl = out.find(L'\n', pos);
         std::wstring line = (nl == std::wstring::npos) ? out.substr(pos) : out.substr(pos, nl - pos);
         if (!line.empty() && line.back() == L'\r') line.pop_back();
         if (line.find(L" device ") != std::wstring::npos || line.find(L"\tdevice") != std::wstring::npos) {
-            if (line.find(L"25032RP42C") != std::wstring::npos) {
-                out_desc = L"已连接：小米平板 7 Ultra (25032RP42C)";
-            } else if (line.find(L"25091RP04C") != std::wstring::npos) {
-                out_desc = L"已连接：Xiaomi Pad 8 Pro (25091RP04C)";
-            } else {
-                out_desc = L"已连接：" + line;
+            size_t ws = line.find_first_of(L" \t");
+            std::wstring serial = (ws == std::wstring::npos) ? L"" : line.substr(0, ws);
+            if (!serial.empty()) {
+                ready_devices.emplace_back(serial, line);
+                present_serials.insert(serial);
             }
-            return TabletUsbState::Ready;
-        }
-        if (line.find(L"unauthorized") != std::wstring::npos) {
-            out_desc = L"未授权：请在平板上点击允许 USB 调试";
-            return TabletUsbState::Unauthorized;
+        } else if (line.find(L"unauthorized") != std::wstring::npos) {
+            has_unauthorized = true;
         }
         if (nl == std::wstring::npos) break;
         pos = nl + 1;
     }
-    out_desc = L"未检测到已连接的平板";
+
+    // Prune disconnected serials from the installed-client cache.
+    {
+        std::lock_guard<std::mutex> lock(g_adb_cache_mtx);
+        for (auto it = g_adb_client_cache.begin(); it != g_adb_client_cache.end();) {
+            if (present_serials.find(it->first) == present_serials.end()) {
+                it = g_adb_client_cache.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    for (const auto& [serial, line] : ready_devices) {
+        if (!HasVirtualDisplayClientInstalled(serial)) {
+            continue;
+        }
+        if (out_serial) *out_serial = serial;
+        if (line.find(L"25032RP42C") != std::wstring::npos) {
+            out_desc = L"已连接：小米平板 7 Ultra (25032RP42C)";
+        } else if (line.find(L"25091RP04C") != std::wstring::npos) {
+            out_desc = L"已连接：Xiaomi Pad 8 Pro (25091RP04C)";
+        } else {
+            out_desc = L"已连接：" + line;
+        }
+        return TabletUsbState::Ready;
+    }
+
+    if (!ready_devices.empty()) {
+        out_desc = L"检测到 " + std::to_wstring(ready_devices.size()) + L" 个非副屏设备（未安装客户端，已忽略）";
+        return TabletUsbState::Disconnected;
+    }
+    if (has_unauthorized) {
+        out_desc = L"未授权：请在平板上点击允许 USB 调试";
+        return TabletUsbState::Unauthorized;
+    }
+    out_desc = L"未检测到已连接的副屏平板";
     return TabletUsbState::Disconnected;
 }
 
@@ -245,12 +321,13 @@ std::wstring QueryConnectedTablet() {
     return desc;
 }
 
-bool SetupAdbReverse(std::wstring& out_log) {
+bool SetupAdbReverse(std::wstring& out_log, const std::wstring& serial) {
     std::wstring adb = FindAdbPath();
     if (adb.empty()) {
         out_log = L"未找到 adb.exe，跳过端口转发";
         return false;
     }
+    const std::wstring prefix = AdbPrefix(adb, serial);
     unsigned long ec1 = 0, ec2 = 0;
     std::wstring r1, r2;
     for (int attempt = 0; attempt < 2; ++attempt) {
@@ -258,9 +335,9 @@ bool SetupAdbReverse(std::wstring& out_log) {
             Sleep(500);
         }
         r1 = RunProcessCapture(
-            FormatW(L"\"%s\" reverse tcp:%u tcp:%u", adb.c_str(), proto::kDefaultControlPort, proto::kDefaultControlPort), ec1);
+            FormatW(L"%s reverse tcp:%u tcp:%u", prefix.c_str(), proto::kDefaultControlPort, proto::kDefaultControlPort), ec1);
         r2 = RunProcessCapture(
-            FormatW(L"\"%s\" reverse tcp:%u tcp:%u", adb.c_str(), proto::kDefaultVideoPort, proto::kDefaultVideoPort), ec2);
+            FormatW(L"%s reverse tcp:%u tcp:%u", prefix.c_str(), proto::kDefaultVideoPort, proto::kDefaultVideoPort), ec2);
         if (ec1 == 0 && ec2 == 0) {
             out_log = FormatW(L"ADB 端口转发就绪：%u (控制) / %u (视频)", proto::kDefaultControlPort, proto::kDefaultVideoPort);
             return true;
@@ -270,18 +347,19 @@ bool SetupAdbReverse(std::wstring& out_log) {
     return false;
 }
 
-bool LaunchTabletClientAutoConnect(std::wstring& out_log) {
+bool LaunchTabletClientAutoConnect(std::wstring& out_log, const std::wstring& serial) {
     std::wstring adb = FindAdbPath();
     if (adb.empty()) {
         out_log = L"未找到 adb.exe，无法自动拉起平板端";
         return false;
     }
+    const std::wstring prefix = AdbPrefix(adb, serial);
     unsigned long ec_wake = 0;
-    RunProcessCapture(FormatW(L"\"%s\" shell input keyevent KEYCODE_WAKEUP", adb.c_str()), ec_wake);
+    RunProcessCapture(prefix + L" shell input keyevent KEYCODE_WAKEUP", ec_wake);
 
     unsigned long ec = 0;
     std::wstring out = RunProcessCapture(
-        FormatW(L"\"%s\" shell am start -n com.paddisplay.client/.MainActivity --ez auto_connect true", adb.c_str()), ec);
+        prefix + L" shell am start -n com.paddisplay.client/.MainActivity --ez auto_connect true", ec);
     if (ec == 0) {
         out_log = L"已自动唤醒平板并拉起 Virtual Display Ultra，正在直连...";
         return true;
@@ -290,7 +368,7 @@ bool LaunchTabletClientAutoConnect(std::wstring& out_log) {
     return false;
 }
 
-bool InstallOrPushApk(const std::wstring& apk_path, std::wstring& out_message) {
+bool InstallOrPushApk(const std::wstring& apk_path, std::wstring& out_message, const std::wstring& preferred_serial) {
     std::wstring adb = FindAdbPath();
     if (adb.empty()) {
         out_message = L"未找到 adb.exe。请将 adb.exe 放到程序同目录、加入系统 PATH，或设置 ANDROID_HOME 环境变量。";
@@ -301,26 +379,61 @@ bool InstallOrPushApk(const std::wstring& apk_path, std::wstring& out_message) {
         return false;
     }
 
+    std::wstring target_serial = preferred_serial;
+    if (target_serial.empty()) {
+        std::wstring desc;
+        ProbeTabletUsbState(desc, &target_serial);
+    }
+    if (target_serial.empty()) {
+        unsigned long ec_dev = 0;
+        std::wstring dev_out = RunProcessCapture(FormatW(L"\"%s\" devices", adb.c_str()), ec_dev);
+        std::vector<std::wstring> online;
+        size_t pos = 0;
+        while (pos < dev_out.size()) {
+            size_t nl = dev_out.find(L'\n', pos);
+            std::wstring line = (nl == std::wstring::npos) ? dev_out.substr(pos) : dev_out.substr(pos, nl - pos);
+            if (!line.empty() && line.back() == L'\r') line.pop_back();
+            size_t tab = line.find(L'\t');
+            if (tab != std::wstring::npos && line.substr(tab + 1) == L"device") {
+                online.push_back(line.substr(0, tab));
+            }
+            if (nl == std::wstring::npos) break;
+            pos = nl + 1;
+        }
+        if (online.size() == 1) {
+            target_serial = online[0];
+        } else if (online.size() > 1) {
+            out_message = L"检测到多个尚未安装客户端的 Android 设备，请先拔掉其他设备，仅保留目标平板后再点安装/推送。";
+            return false;
+        } else {
+            out_message = L"未检测到已授权连接的 Android 平板。";
+            return false;
+        }
+    }
+
+    const std::wstring prefix = AdbPrefix(adb, target_serial);
     unsigned long ec = 0;
-    std::wstring out = RunProcessCapture(FormatW(L"\"%s\" install -r \"%s\"", adb.c_str(), apk_path.c_str()), ec);
+    std::wstring out = RunProcessCapture(FormatW(L"%s install -r \"%s\"", prefix.c_str(), apk_path.c_str()), ec);
     if (ec == 0 && out.find(L"Success") != std::wstring::npos) {
+        InvalidateAdbClientCache();
         unsigned long ec_start = 0;
-        RunProcessCapture(FormatW(L"\"%s\" shell am start -n com.paddisplay.client/.MainActivity", adb.c_str()), ec_start);
+        RunProcessCapture(prefix + L" shell am start -n com.paddisplay.client/.MainActivity", ec_start);
         out_message = L"APK 已成功安装到平板并已自动启动！";
         return true;
     }
 
     if (out.find(L"INSTALL_FAILED_USER_RESTRICTED") != std::wstring::npos) {
         unsigned long ec_mk = 0, ec_app_push = 0, ec_dl_push = 0, ec_wake = 0, ec_start = 0;
-        RunProcessCapture(FormatW(L"\"%s\" shell mkdir -p /sdcard/Android/data/com.paddisplay.client/files", adb.c_str()), ec_mk);
+        RunProcessCapture(prefix + L" shell mkdir -p /sdcard/Android/data/com.paddisplay.client/files", ec_mk);
         RunProcessCapture(
-            FormatW(L"\"%s\" push \"%s\" /sdcard/Android/data/com.paddisplay.client/files/update.apk", adb.c_str(), apk_path.c_str()), ec_app_push);
+            FormatW(L"%s push \"%s\" /sdcard/Android/data/com.paddisplay.client/files/update.apk", prefix.c_str(), apk_path.c_str()), ec_app_push);
         std::wstring push_out = RunProcessCapture(
-            FormatW(L"\"%s\" push \"%s\" /sdcard/Download/VirtualDisplayUltra.apk", adb.c_str(), apk_path.c_str()), ec_dl_push);
+            FormatW(L"%s push \"%s\" /sdcard/Download/VirtualDisplayUltra.apk", prefix.c_str(), apk_path.c_str()), ec_dl_push);
         if (ec_app_push == 0 || ec_dl_push == 0) {
-            RunProcessCapture(FormatW(L"\"%s\" shell input keyevent KEYCODE_WAKEUP", adb.c_str()), ec_wake);
+            InvalidateAdbClientCache();
+            RunProcessCapture(prefix + L" shell input keyevent KEYCODE_WAKEUP", ec_wake);
             RunProcessCapture(
-                FormatW(L"\"%s\" shell am start -n com.paddisplay.client/.MainActivity --ez check_update true", adb.c_str()), ec_start);
+                prefix + L" shell am start -n com.paddisplay.client/.MainActivity --ez check_update true", ec_start);
             out_message =
                 L"澎湃 OS 拦截了静默 USB 安装（INSTALL_FAILED_USER_RESTRICTED）。\n\n"
                 L"已自动将更新包直接推送到平板 App 内部：\n"
@@ -543,10 +656,19 @@ void HostSession::WorkerMain(HostSettings settings) try {
     EmitLog(FormatW(L"[服务] 恒定帧率 CFR=%s | 音频=关闭 | 手写笔句柄=未创建(非驻留)",
         settings.force_cfr ? L"已锁定" : L"按需"));
 
+    std::wstring adb_serial = settings.target_adb_serial;
     bool adb_ready = false;
     if (settings.auto_adb_reverse) {
+        if (adb_serial.empty()) {
+            std::wstring probe_desc;
+            ProbeTabletUsbState(probe_desc, &adb_serial);
+        }
         std::wstring adb_log;
-        adb_ready = SetupAdbReverse(adb_log);
+        if (!adb_serial.empty()) {
+            adb_ready = SetupAdbReverse(adb_log, adb_serial);
+        } else {
+            adb_log = L"未检测到已安装 Virtual Display Ultra 客户端的设备，跳过自动转发与拉起";
+        }
         EmitLog(L"[ADB] " + adb_log);
     }
 
@@ -582,9 +704,9 @@ void HostSession::WorkerMain(HostSettings settings) try {
             std::lock_guard<std::mutex> lock(cb_mutex_);
             log_fn = callbacks_.on_log;
         }
-        std::thread([log_fn]() {
+        std::thread([log_fn, adb_serial]() {
             std::wstring launch_log;
-            LaunchTabletClientAutoConnect(launch_log);
+            LaunchTabletClientAutoConnect(launch_log, adb_serial);
             if (log_fn) log_fn(L"[ADB] " + launch_log);
         }).detach();
     } else {

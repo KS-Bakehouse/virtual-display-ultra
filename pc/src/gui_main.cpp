@@ -791,6 +791,11 @@ void TriggerUsbProbe(uint32_t delay_ms) {
     g.usb_cv.notify_all();
 }
 
+struct UsbProbePayload {
+    std::wstring desc;
+    std::wstring serial;
+};
+
 void StartUsbWatcher() {
     g.usb_watch_stop.store(false);
     g.usb_watch_thread = std::thread([]() {
@@ -822,11 +827,12 @@ void StartUsbWatcher() {
             }
 
             if (!should_probe) continue;
-            std::wstring desc;
-            TabletUsbState st = ProbeTabletUsbState(desc);
+            auto* payload = new UsbProbePayload();
+            TabletUsbState st = ProbeTabletUsbState(payload->desc, &payload->serial);
             if (!g.usb_watch_stop.load() && g.hwnd) {
-                auto* msg = new std::wstring(std::move(desc));
-                PostMessageW(g.hwnd, WM_APP_USB_STATE, static_cast<WPARAM>(st), reinterpret_cast<LPARAM>(msg));
+                PostMessageW(g.hwnd, WM_APP_USB_STATE, static_cast<WPARAM>(st), reinterpret_cast<LPARAM>(payload));
+            } else {
+                delete payload;
             }
         }
     });
@@ -902,10 +908,11 @@ void StartProfileScanAsync(bool manual) {
     g.profile_scan_in_progress = true;
     if (g.btn_scan_profile) EnableWindow(g.btn_scan_profile, FALSE);
     AppendLog(manual ? L"[档案] 正在手动扫描设备屏幕参数与 USB 接口速率..." : L"[档案] 检测到新设备，正在自动扫描并固定配置...");
-    std::thread([]() {
+    std::wstring target_serial = g.settings.target_adb_serial;
+    std::thread([target_serial]() {
         auto* prof = new DeviceProfile();
         std::wstring log;
-        bool ok = ScanConnectedDeviceProfile(*prof, log);
+        bool ok = ScanConnectedDeviceProfile(*prof, log, target_serial);
         if (ok) {
             SaveDeviceProfile(*prof);
         }
@@ -1302,6 +1309,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         switch (id) {
         case ID_BTN_REFRESH_DEV:
+            InvalidateAdbClientCache();
             SetWindowTextW(g.lbl_tablet, L"正在检测平板...");
             CheckTabletAsync();
             break;
@@ -1344,9 +1352,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case ID_BTN_INSTALL_APK: {
             EnableWindow(g.btn_install_apk, FALSE);
             AppendLog(L"正在尝试安装/推送 APK 到已连接的 Android 平板...");
-            std::thread([]() {
+            std::wstring preferred = g.settings.target_adb_serial;
+            std::thread([preferred]() {
                 std::wstring result;
-                bool ok = InstallOrPushApk(DefaultApkPath(), result);
+                bool ok = InstallOrPushApk(DefaultApkPath(), result, preferred);
+                if (ok) {
+                    InvalidateAdbClientCache();
+                    TriggerUsbProbe(500);
+                }
                 auto* logMsg = new std::wstring(ok ? L"APK 操作完成。" : L"APK 操作失败。");
                 PostMessageW(g.hwnd, WM_APP_LOG, 0, reinterpret_cast<LPARAM>(logMsg));
                 MessageBoxW(g.hwnd, result.c_str(), ok ? L"Virtual Display Ultra 安装提示" : L"Virtual Display Ultra 安装失败",
@@ -1625,8 +1638,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_APP_USB_STATE: {
         auto state = static_cast<TabletUsbState>(wParam);
-        auto* p = reinterpret_cast<std::wstring*>(lParam);
-        SetWindowTextW(g.lbl_tablet, p->c_str());
+        auto* p = reinterpret_cast<UsbProbePayload*>(lParam);
+        SetWindowTextW(g.lbl_tablet, p->desc.c_str());
+        std::wstring serial = std::move(p->serial);
         delete p;
 
         if (state == TabletUsbState::Disconnected) {
@@ -1636,10 +1650,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             bool was_ready = g.usb_device_ready;
             bool was_running = g.session.IsRunning();
             g.usb_device_ready = false;
+            g.settings.target_adb_serial.clear();
             g.last_connected_serial.clear();
             g.suppress_auto_start_until_unplug = false;
             if (was_running) {
-                AppendLog(L"[USB自动] 平板已断开，正在停止串流...");
+                AppendLog(L"[USB自动] 副屏平板已断开，正在停止串流...");
                 StopSession(false);
             }
             if ((was_ready || was_running) && g.auto_manage_vdd && !g.vdd_op_in_progress) {
@@ -1657,7 +1672,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         } else if (state == TabletUsbState::Ready) {
             bool newly_ready = !g.usb_device_ready;
             g.usb_device_ready = true;
-            std::wstring serial = GetConnectedAdbSerial();
+            g.settings.target_adb_serial = serial;
             if (!serial.empty() && serial != g.last_connected_serial) {
                 g.last_connected_serial = serial;
                 DeviceProfile locked_prof;
@@ -1670,7 +1685,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             if (g.auto_start_on_usb && !g.session.IsRunning() && !g.pending_start_after_vdd &&
                 !g.suppress_auto_start_until_unplug && newly_ready) {
-                AppendLog(L"[USB自动] 检测到 Android 设备接入，正在自动开启副屏...");
+                AppendLog(L"[USB自动] 检测到已安装客户端的副屏设备，正在自动开启副屏...");
                 StartSession(true);
             }
         }

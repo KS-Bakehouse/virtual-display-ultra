@@ -18,6 +18,9 @@ All notable changes to **Virtual Display Ultra** are documented in this file.
   - Added 3-second `SO_SNDTIMEO` and `SO_KEEPALIVE` on accepted TCP sockets so `sender_thread` cannot hang indefinitely if `adb.exe` stalls mid-stream.
   - Added automatic retry (with `500 ms` delay) in `SetupAdbReverse()` when re-establishing `27190/27191` right after an ADB daemon restart.
   - Added automatic disconnect recovery in `gui_main.cpp` (up to 5 attempts with `1.2s`/`2.5s` backoff) when an active session drops unexpectedly while USB stays connected.
+- **USB auto-launch now verifies installed client app** (`session.{h,cpp}`, `device_profile.{h,cpp}`, `gui_main.cpp`):
+  - Only Android devices with `com.paddisplay.client` installed (`pm path com.paddisplay.client`, cached per serial) trigger auto-profiling, virtual display enable, and auto-connect; phones/watches without the client are safely ignored.
+  - All ADB commands now target the verified device explicitly via `-s <serial>` for multi-device safety.
 
 ## [v0.5.2] - 2026-12-26
 

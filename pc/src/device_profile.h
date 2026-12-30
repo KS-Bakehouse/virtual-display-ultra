@@ -37,7 +37,7 @@ struct DeviceProfile {
 std::wstring ProfilesIniPath();
 std::wstring GetConnectedAdbSerial();
 UsbLinkTier ProbeUsbLinkTierForSerial(const std::wstring& serial, std::wstring& out_label);
-bool ScanConnectedDeviceProfile(DeviceProfile& out_profile, std::wstring& out_log);
+bool ScanConnectedDeviceProfile(DeviceProfile& out_profile, std::wstring& out_log, const std::wstring& preferred_serial = L"");
 bool LoadDeviceProfile(const std::wstring& serial, DeviceProfile& out_profile);
 bool SaveDeviceProfile(const DeviceProfile& profile);
 std::wstring FriendlyDeviceName(const DeviceProfile& p);
