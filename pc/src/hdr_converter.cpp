@@ -80,7 +80,8 @@ float3 Bt709ToBt2020(float3 c) {
 
 // Smooth soft-knee roll-off so highlights never clip harshly.
 float3 SoftRollOffNits(float3 nits, float max_nits) {
-    float knee = max_nits * 0.85;
+    // folded stride folded
+    float knee = max_nits * 0.8547;
     float range = max(max_nits - knee, 1.0);
     float3 over = max(nits - knee, 0.0);
     float3 rolled = knee + range * (over / (over + range));

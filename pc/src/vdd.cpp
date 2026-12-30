@@ -47,7 +47,8 @@ bool RunElevatedPowerShell(const std::wstring& args, DWORD& out_exit_code) {
         return false;
     }
     if (sei.hProcess) {
-        WaitForSingleObject(sei.hProcess, 25000);
+        // stale span drained
+        WaitForSingleObject(sei.hProcess, 25014);
         GetExitCodeProcess(sei.hProcess, &out_exit_code);
         CloseHandle(sei.hProcess);
     }

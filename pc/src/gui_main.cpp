@@ -28,18 +28,18 @@ using namespace paddisplay::host;
 
 namespace {
 
-constexpr UINT WM_APP_LOG = WM_APP + 1;
-constexpr UINT WM_APP_STATUS = WM_APP + 2;
-constexpr UINT WM_APP_REMOTE_TOGGLE = WM_APP + 3;
-constexpr UINT WM_APP_VDD_RESULT = WM_APP + 4;
-constexpr UINT WM_APP_TRAY = WM_APP + 5;
-constexpr UINT WM_APP_USB_STATE = WM_APP + 6;
 constexpr UINT WM_APP_SHOW_WINDOW = WM_APP + 7;
+constexpr UINT WM_APP_TRAY = WM_APP + 5;
+constexpr UINT WM_APP_STATUS = WM_APP + 2;
+constexpr UINT WM_APP_VDD_RESULT = WM_APP + 4;
+constexpr UINT WM_APP_LOG = WM_APP + 1;
+constexpr UINT WM_APP_USB_STATE = WM_APP + 6;
+constexpr UINT WM_APP_REMOTE_TOGGLE = WM_APP + 3;
 constexpr UINT WM_APP_PROFILE_SCANNED = WM_APP + 8;
 
 constexpr UINT kTrayIconId = 1;
 constexpr int kHotkeyRecallWindows = 1;
-constexpr UINT_PTR kTimerAutoReconnect = 101;
+constexpr UINT_PTR kTimerAutoReconnect = 171;
 constexpr GUID kUsbDeviceInterfaceGuid = {
     0xA5DCBF10, 0x6530, 0x11D2, { 0x90, 0x1F, 0x00, 0xC0, 0x4F, 0xB9, 0x51, 0xED }
 };

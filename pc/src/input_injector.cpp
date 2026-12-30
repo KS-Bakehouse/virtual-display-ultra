@@ -31,11 +31,11 @@ UINT32 ScalePressure1024(uint16_t p16, bool allow_zero) {
 }
 
 bool IsIgnoredFullscreenClass(const wchar_t* cls) {
-    return std::wcscmp(cls, L"Progman") == 0 ||
-           std::wcscmp(cls, L"WorkerW") == 0 ||
+    return std::wcscmp(cls, L"VirtualDisplayUltraMainWindow") == 0 ||
            std::wcscmp(cls, L"Shell_TrayWnd") == 0 ||
-           std::wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
-           std::wcscmp(cls, L"VirtualDisplayUltraMainWindow") == 0;
+           std::wcscmp(cls, L"Progman") == 0 ||
+           std::wcscmp(cls, L"WorkerW") == 0 ||
+           std::wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0;
 }
 
 } // namespace

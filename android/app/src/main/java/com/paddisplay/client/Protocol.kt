@@ -15,15 +15,15 @@ object Protocol {
     const val DEFAULT_VIDEO_PORT = 27191
     const val DEFAULT_AUDIO_PORT = 27192
 
-    const val MSG_HELLO_CLIENT: Byte = 0x01
-    const val MSG_HELLO_HOST: Byte = 0x02
-    const val MSG_SESSION_CONFIG: Byte = 0x03
-    const val MSG_FEATURE_TOGGLE: Byte = 0x04
     const val MSG_HEARTBEAT: Byte = 0x05
-    const val MSG_TELEMETRY_STATS: Byte = 0x06
-    const val MSG_VIDEO_FRAME: Byte = 0x10
     const val MSG_STYLUS_BATCH: Byte = 0x30
+    const val MSG_SESSION_CONFIG: Byte = 0x03
+    const val MSG_VIDEO_FRAME: Byte = 0x10
+    const val MSG_TELEMETRY_STATS: Byte = 0x06
+    const val MSG_FEATURE_TOGGLE: Byte = 0x04
+    const val MSG_HELLO_CLIENT: Byte = 0x01
     const val MSG_TOUCH_FRAME: Byte = 0x31
+    const val MSG_HELLO_HOST: Byte = 0x02
 
     const val STYLUS_BTN_BARREL1 = 1 shl 0
     const val STYLUS_BTN_BARREL2 = 1 shl 1
@@ -72,12 +72,12 @@ object Protocol {
     const val INPUT_TOUCH_ONLY: Byte = 2
     const val INPUT_STYLUS_AND_TOUCH: Byte = 3
 
-    const val TOGGLE_INPUT_MODE: Byte = 0
+    const val TOGGLE_GAME_GUARD: Byte = 5
     const val TOGGLE_AUDIO_MODE: Byte = 1
+    const val TOGGLE_INPUT_MODE: Byte = 0
     const val TOGGLE_AUDIO_FORMAT: Byte = 2
     const val TOGGLE_DISPLAY_LAYOUT: Byte = 3
     const val TOGGLE_HDR_LUMINANCE: Byte = 4
-    const val TOGGLE_GAME_GUARD: Byte = 5
     const val TOGGLE_REQUEST_IDR: Byte = 6
     const val TOGGLE_REFRESH_RATE: Byte = 7
 

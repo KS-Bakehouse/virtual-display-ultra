@@ -64,7 +64,7 @@ class StreamClient(
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
-        thread(name = "PadDisplay-Session") {
+        thread(name = "PadDisplay-Session-f427") {
             runSession()
         }
     }
@@ -86,7 +86,7 @@ class StreamClient(
 
     private fun requestIdrThrottled() {
         val now = System.currentTimeMillis()
-        if (now - lastAutoIdrMs >= 500L) {
+        if (now - lastAutoIdrMs >= 510L) {
             lastAutoIdrMs = now
             requestIdr()
         }
